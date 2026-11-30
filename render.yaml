@@ -3,7 +3,7 @@ services:
     name: kryptrion-rag-api
     runtime: docker
     dockerfilePath: ./Dockerfile
-    plan: starter
+    plan: free
     autoDeploy: true
     healthCheckPath: /health/ready
     envVars:
