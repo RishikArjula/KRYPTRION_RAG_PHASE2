@@ -1,0 +1,87 @@
+
+# ==========================================
+# KRYPTRION RAG - GIT IGNORE
+# ==========================================
+
+# ENVIRONMENT AND SECRETS
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# PYTHON CACHE
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# VIRTUAL ENVIRONMENTS
+venv/
+.venv/
+ENV/
+env/
+
+# BUILD FILES
+build/
+dist/
+*.egg-info/
+
+# TESTING AND COVERAGE
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE SETTINGS
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# LOGS
+*.log
+logs/
+
+# FAISS VECTOR DATABASE
+storage/faiss/*
+!storage/faiss/.gitkeep
+
+# SERIALIZED AND INDEX FILES
+*.index
+*.faiss
+*.pkl
+
+# MODEL AND EMBEDDING CACHES
+.cache/
+huggingface_cache/
+.sentence_transformers/
+
+# OPERATING SYSTEM FILES
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# LOCAL PHASE II SCRIPTS AND DIAGNOSTICS
+.local_phase2_*
+local_phase2_*
+scratch_validate.py
+pdf_inspection_report.txt
+
+# LOCAL EVALUATION OUTPUTS
+*.checkpoint.json
+
+# ARCHIVES AND GENERATED PACKAGES
+*.zip
+
+# DOCKER (NOT REQUIRED FOR CURRENT GITHUB PUSH)
+Dockerfile
+.dockerignore
+
+# LOCAL DATABASE BACKUPS
+backups/
+
+
+

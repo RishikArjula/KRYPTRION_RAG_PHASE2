@@ -1,0 +1,33 @@
+
+# LangChain and RAG
+langchain
+langchain-community
+langchain-core
+langchain-text-splitters
+langchain-huggingface
+langchain-groq
+langchain-openai
+
+# Backend API
+fastapi
+uvicorn[standard]
+pydantic
+pydantic-settings
+python-dotenv
+
+# Document processing and embeddings
+faiss-cpu
+sentence-transformers
+pypdf
+python-docx
+
+# PostgreSQL and pgvector
+psycopg[binary]>=3.2,<4
+pgvector>=0.3,<1
+
+# Authentication and HTTP
+PyJWT[crypto]
+httpx
+
+# Testing
+pytest
