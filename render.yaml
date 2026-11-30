@@ -1,11 +1,13 @@
 services:
   - type: web
     name: kryptrion-rag-api
-    runtime: docker
-    dockerfilePath: ./Dockerfile
+    runtime: python
     plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn api:app --host 0.0.0.0 --port $PORT
     autoDeploy: true
     healthCheckPath: /health/ready
+
     envVars:
       - key: APP_ENV
         value: production
@@ -14,8 +16,6 @@ services:
       - key: API_HOST
         value: 0.0.0.0
       - key: API_PORT
-        value: "8000"
-      - key: PORT
         value: "8000"
       - key: CORS_ALLOW_ALL
         value: "false"
