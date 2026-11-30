@@ -1,0 +1,49 @@
+services:
+  - type: web
+    name: kryptrion-rag-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    autoDeploy: true
+    healthCheckPath: /health/ready
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DEBUG
+        value: "false"
+      - key: API_HOST
+        value: 0.0.0.0
+      - key: API_PORT
+        value: "8000"
+      - key: PORT
+        value: "8000"
+      - key: CORS_ALLOW_ALL
+        value: "false"
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: LLM_PROVIDER
+        value: groq
+      - key: GROQ_MODEL
+        value: llama-3.3-70b-versatile
+      - key: GROQ_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      - key: SUPABASE_JWKS_URL
+        sync: false
+      - key: SUPABASE_JWT_ISSUER
+        sync: false
+      - key: SUPABASE_DB_URL
+        sync: false
+      - key: SUPABASE_APPROVAL_DB_URL
+        sync: false
+      - key: RAG_SOC_READER_DB_URL
+        sync: false
+      - key: RAG_SECURITY_READER_DB_URL
+        sync: false
+      - key: RAG_IT_READER_DB_URL
+        sync: false
+      - key: RAG_ADMIN_READER_DB_URL
+        sync: false
