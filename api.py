@@ -5,6 +5,7 @@ import base64
 import binascii
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
+import importlib.util
 import json
 import logging
 import math
@@ -26,7 +27,12 @@ from starlette.concurrency import run_in_threadpool
 from src.approval import ApprovalExecutionError, approve_document
 from src.auth import get_current_identity
 from src.classification import validate_document_metadata
-from src.config import VALID_ROLES, settings
+from src.config import (
+    SUPPORTED_EMBEDDING_DIMENSIONS,
+    SUPPORTED_EMBEDDING_MODEL,
+    VALID_ROLES,
+    settings,
+)
 from src.document_lifecycle import (
     DocumentLifecycleError,
     LifecycleNotFoundError,
@@ -356,9 +362,11 @@ def _check_database_readiness(timeout_seconds: float) -> bool:
 
 def _check_embedding_readiness() -> bool:
     try:
-        from src.embeddings import get_embedding_model
-
-        return get_embedding_model() is not None
+        return (
+            settings.EMBEDDING_MODEL == SUPPORTED_EMBEDDING_MODEL
+            and settings.EMBEDDING_DIMENSIONS == SUPPORTED_EMBEDDING_DIMENSIONS
+            and importlib.util.find_spec("sentence_transformers") is not None
+        )
     except Exception as error:
         logger.warning(
             "Embedding readiness check failed: %s",
@@ -795,7 +803,7 @@ def _lifecycle_error_response(error: Exception) -> HTTPException:
     )
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def root():
     return {
         "application": settings.APP_NAME,
@@ -803,8 +811,8 @@ async def root():
     }
 
 
-@app.get("/health")
-@app.get("/health/live")
+@app.api_route("/health", methods=["GET", "HEAD"])
+@app.api_route("/health/live", methods=["GET", "HEAD"])
 async def health_check():
     return {
         "status": "healthy",
@@ -812,8 +820,8 @@ async def health_check():
     }
 
 
-@app.get("/health/ready")
-@app.get("/ready")
+@app.api_route("/health/ready", methods=["GET", "HEAD"])
+@app.api_route("/ready", methods=["GET", "HEAD"])
 def readiness_check():
     is_ready, checks = _evaluate_readiness()
     status_code = 200 if is_ready else 503

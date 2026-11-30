@@ -1734,3 +1734,20 @@ def test_admin_release_multipart_document_types(client, monkeypatch):
         files=five_files,
     )
     assert bad_mode_field.status_code == 400
+
+
+def test_head_probes_and_nonblocking_embedding_readiness(client, monkeypatch):
+    monkeypatch.setattr(api.settings, "READINESS_CACHE_TTL_SECONDS", 0.0)
+    monkeypatch.setattr(api, "_check_auth_config_readiness", lambda: True)
+    monkeypatch.setattr(api, "_check_llm_config_readiness", lambda: True)
+    monkeypatch.setattr(api, "_check_jwks_readiness", lambda _timeout: True)
+    monkeypatch.setattr(api, "_check_database_readiness", lambda _timeout: True)
+
+    def _fail_if_loaded():
+        raise AssertionError("Readiness must not synchronously load the embedding model.")
+
+    monkeypatch.setattr("src.embeddings.get_embedding_model", _fail_if_loaded)
+
+    for path in ("/", "/health", "/health/live", "/health/ready", "/ready"):
+        resp = client.head(path)
+        assert resp.status_code == 200, path
