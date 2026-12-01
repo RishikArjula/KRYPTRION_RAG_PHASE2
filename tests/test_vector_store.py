@@ -224,3 +224,51 @@ def test_similarity_search_filters_by_embedding_model_and_blocks_cross_model(mon
     assert len(gemini_docs) == 1
     assert gemini_docs[0].metadata["embedding_model"] == "gemini-embedding-2"
     assert executed_queries[-1][1][2] == "gemini-embedding-2"
+
+
+def test_similarity_search_raises_on_empty_active_corpus_and_returns_empty_when_corpus_active(monkeypatch):
+    class _FakeEmbeddings:
+        def embed_query(self, _text):
+            return [0.1] * 384
+
+    class _FakeRes:
+        def __init__(self, rows, one=None):
+            self._rows = rows
+            self._one = one
+
+        def fetchall(self):
+            return self._rows
+
+        def fetchone(self):
+            return self._one
+
+    class _FakeConn:
+        def __init__(self, corpus_active: bool):
+            self.corpus_active = corpus_active
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None):
+            if "EXISTS" in sql:
+                return _FakeRes([], (self.corpus_active,))
+            return _FakeRes([])
+
+    monkeypatch.setattr("src.vector_store.get_embedding_model", lambda: _FakeEmbeddings())
+    monkeypatch.setattr("src.vector_store.register_vector", lambda _conn: None)
+    monkeypatch.setattr("src.vector_store.settings.EMBEDDING_MODEL", "gemini-embedding-2")
+    monkeypatch.setattr("src.vector_store.settings.EMBEDDING_DIMENSIONS", 384)
+
+    store = SupabaseVectorStore(
+        "postgresql://reader:secret@db.example.com:5432/postgres?sslmode=require"
+    )
+
+    monkeypatch.setattr("psycopg.connect", lambda **_kw: _FakeConn(corpus_active=False))
+    with pytest.raises(RuntimeError, match="No active knowledge base chunks"):
+        store.similarity_search("What is defense in depth?", user_role="soc_analyst", k=4)
+
+    monkeypatch.setattr("psycopg.connect", lambda **_kw: _FakeConn(corpus_active=True))
+    assert store.similarity_search("Out of domain query?", user_role="soc_analyst", k=4) == []

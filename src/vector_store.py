@@ -25,6 +25,10 @@ from src.embeddings import get_embedding_model
 logger = logging.getLogger(__name__)
 
 
+class KnowledgeBaseNotReadyError(RuntimeError):
+    """Raised when no active approved chunks exist for the active embedding model."""
+
+
 def _parse_reader_database_url(database_url: str) -> dict:
     """Parse a read-only PostgreSQL connection URL safely."""
 
@@ -296,6 +300,28 @@ class SupabaseVectorStore:
                     ),
                 ).fetchall()
 
+                if not rows:
+                    corpus_row = conn.execute(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1
+                            FROM rag.document_chunks
+                            WHERE classification_status = 'approved'
+                              AND is_active = TRUE
+                              AND embedding_model = %s
+                              AND vector_dims(embedding) = %s
+                        )
+                        """,
+                        (
+                            settings.EMBEDDING_MODEL,
+                            settings.EMBEDDING_DIMENSIONS,
+                        ),
+                    ).fetchone()
+                    if not corpus_row or not corpus_row[0]:
+                        raise KnowledgeBaseNotReadyError(
+                            "No active knowledge base chunks are available for the configured embedding model."
+                        )
+
             results = []
 
             for row in rows:
@@ -357,7 +383,7 @@ class SupabaseVectorStore:
 
             return results
 
-        except (ValueError, PermissionError):
+        except (ValueError, PermissionError, KnowledgeBaseNotReadyError):
             raise
 
         except Exception as error:

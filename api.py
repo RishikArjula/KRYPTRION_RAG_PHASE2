@@ -180,7 +180,7 @@ async def add_security_headers(request: Request, call_next):
 
     if (
         request.url.path.startswith("/api/")
-        or request.url.path in {"/health/ready", "/ready"}
+        or request.url.path in {"/health/ready", "/ready", "/health/knowledge-base"}
         or response.status_code >= 400
     ):
         response.headers.setdefault("Cache-Control", "no-store")
@@ -337,24 +337,44 @@ def _check_jwks_readiness(timeout_seconds: float) -> bool:
         return False
 
 
+def _open_reader_readiness_connection(timeout_seconds: float):
+    """Validate all role reader URLs and open a short-timeout read connection."""
+    for role in sorted(VALID_ROLES):
+        settings.get_reader_connection(role)
+
+    connection_url = settings.get_reader_connection("soc_analyst")
+    import psycopg
+
+    connect_timeout = max(1, int(math.ceil(timeout_seconds)))
+    return psycopg.connect(
+        connection_url,
+        connect_timeout=connect_timeout,
+    )
+
+
 def _check_database_readiness(timeout_seconds: float) -> bool:
+    """Verify role-reader configuration and PostgreSQL connectivity without requiring published corpus."""
     try:
-        for role in sorted(VALID_ROLES):
-            settings.get_reader_connection(role)
-
-        connection_url = settings.get_reader_connection("soc_analyst")
-        import psycopg
-
-        connect_timeout = max(1, int(math.ceil(timeout_seconds)))
-        with psycopg.connect(
-            connection_url,
-            connect_timeout=connect_timeout,
-        ) as connection:
+        with _open_reader_readiness_connection(timeout_seconds) as connection:
             with connection.cursor() as cursor:
                 cursor.execute("SELECT 1")
                 alive = cursor.fetchone()
-                if alive is None:
-                    return False
+        return alive is not None
+    except Exception as error:
+        logger.warning(
+            "Database readiness check failed: %s",
+            type(error).__name__,
+        )
+        return False
+
+
+def _check_knowledge_base_readiness(timeout_seconds: float) -> bool:
+    """Verify at least one active approved chunk matches the configured model and dimensions."""
+    try:
+        if settings.EMBEDDING_DIMENSIONS != SUPPORTED_EMBEDDING_DIMENSIONS:
+            return False
+        with _open_reader_readiness_connection(timeout_seconds) as connection:
+            with connection.cursor() as cursor:
                 cursor.execute(
                     """
                     SELECT EXISTS (
@@ -363,15 +383,16 @@ def _check_database_readiness(timeout_seconds: float) -> bool:
                         WHERE classification_status = 'approved'
                           AND is_active = TRUE
                           AND embedding_model = %s
+                          AND vector_dims(embedding) = %s
                     )
                     """,
-                    (settings.EMBEDDING_MODEL,),
+                    (settings.EMBEDDING_MODEL, settings.EMBEDDING_DIMENSIONS),
                 )
                 corpus_row = cursor.fetchone()
         return bool(corpus_row and corpus_row[0])
     except Exception as error:
         logger.warning(
-            "Database readiness check failed: %s",
+            "Knowledge-base readiness check failed: %s",
             type(error).__name__,
         )
         return False
@@ -474,10 +495,12 @@ class _ReadinessCoordinator:
 
 
 readiness_coordinator = _ReadinessCoordinator()
+knowledge_base_coordinator = _ReadinessCoordinator()
 
 
 def reset_readiness_cache() -> None:
     readiness_coordinator.reset()
+    knowledge_base_coordinator.reset()
 
 
 def _run_readiness_probes() -> tuple[bool, dict[str, str]]:
@@ -496,9 +519,33 @@ def _run_readiness_probes() -> tuple[bool, dict[str, str]]:
     return all(results.values()), checks
 
 
+def _run_knowledge_base_probes() -> tuple[bool, dict[str, str]]:
+    timeout_seconds = float(settings.READINESS_PROBE_TIMEOUT_SECONDS)
+    db_ok = _check_database_readiness(timeout_seconds)
+    emb_ok = _check_embedding_readiness()
+    kb_ok = _check_knowledge_base_readiness(timeout_seconds) if (db_ok and emb_ok) else False
+    results = {
+        "database": db_ok,
+        "embedding": emb_ok,
+        "knowledge_base": kb_ok,
+    }
+    checks = {
+        name: "ok" if passed else "unavailable"
+        for name, passed in results.items()
+    }
+    return all(results.values()), checks
+
+
 def _evaluate_readiness() -> tuple[bool, dict[str, str]]:
     return readiness_coordinator.evaluate(
         probe_fn=_run_readiness_probes,
+        cache_ttl_seconds=float(settings.READINESS_CACHE_TTL_SECONDS),
+    )
+
+
+def _evaluate_knowledge_base_readiness() -> tuple[bool, dict[str, str]]:
+    return knowledge_base_coordinator.evaluate(
+        probe_fn=_run_knowledge_base_probes,
         cache_ttl_seconds=float(settings.READINESS_CACHE_TTL_SECONDS),
     )
 
@@ -849,12 +896,33 @@ async def health_check():
 @app.api_route("/ready", methods=["GET", "HEAD"])
 def readiness_check():
     is_ready, checks = _evaluate_readiness()
+    if checks.get("database") == "ok" and checks.get("embedding") == "ok":
+        kb_ready, _kb_checks = _evaluate_knowledge_base_readiness()
+    else:
+        kb_ready = False
     status_code = 200 if is_ready else 503
     return JSONResponse(
         status_code=status_code,
         content={
             "status": "ready" if is_ready else "not_ready",
             "application": settings.APP_NAME,
+            "checks": checks,
+            "knowledge_base": "ready" if kb_ready else "not_ready",
+        },
+    )
+
+
+@app.api_route("/health/knowledge-base", methods=["GET", "HEAD"])
+def knowledge_base_readiness_check():
+    is_ready, checks = _evaluate_knowledge_base_readiness()
+    status_code = 200 if is_ready else 503
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "status": "ready" if is_ready else "not_ready",
+            "application": settings.APP_NAME,
+            "embedding_model": settings.EMBEDDING_MODEL,
+            "embedding_dimensions": settings.EMBEDDING_DIMENSIONS,
             "checks": checks,
         },
     )

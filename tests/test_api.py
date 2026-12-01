@@ -1753,13 +1753,14 @@ def test_head_probes_and_nonblocking_embedding_readiness(client, monkeypatch):
     monkeypatch.setattr(api, "_check_llm_config_readiness", lambda: True)
     monkeypatch.setattr(api, "_check_jwks_readiness", lambda _timeout: True)
     monkeypatch.setattr(api, "_check_database_readiness", lambda _timeout: True)
+    monkeypatch.setattr(api, "_check_knowledge_base_readiness", lambda _timeout: True)
 
     def _fail_if_loaded():
         raise AssertionError("Readiness must not synchronously load the embedding model.")
 
     monkeypatch.setattr("src.embeddings.get_embedding_model", _fail_if_loaded)
 
-    for path in ("/", "/health", "/health/live", "/health/ready", "/ready"):
+    for path in ("/", "/health", "/health/live", "/health/ready", "/ready", "/health/knowledge-base"):
         resp = client.head(path)
         assert resp.status_code == 200, path
 
@@ -1781,15 +1782,51 @@ def test_gemini_readiness_checks_without_external_calls(client, monkeypatch):
     assert not_ready.json()["checks"]["embedding"] == "unavailable"
 
     monkeypatch.setattr(api.settings, "GEMINI_API_KEY", "test-gemini-key")
-    ready = client.get("/health/ready")
-    assert ready.status_code == 200
-    assert ready.json()["checks"]["embedding"] == "ok"
+    monkeypatch.setattr(api, "_check_knowledge_base_readiness", lambda _timeout: False)
+    ready_pre_publish = client.get("/health/ready")
+    assert ready_pre_publish.status_code == 200
+    assert ready_pre_publish.json()["checks"]["embedding"] == "ok"
+    assert ready_pre_publish.json()["knowledge_base"] == "not_ready"
+
+    kb_pre_publish = client.get("/health/knowledge-base")
+    assert kb_pre_publish.status_code == 503
+    assert kb_pre_publish.json()["status"] == "not_ready"
+    assert kb_pre_publish.json()["checks"]["knowledge_base"] == "unavailable"
+
+    monkeypatch.setattr(api, "_check_knowledge_base_readiness", lambda _timeout: True)
+    ready_post_publish = client.get("/health/ready")
+    assert ready_post_publish.status_code == 200
+    assert ready_post_publish.json()["knowledge_base"] == "ready"
+
+    kb_post_publish = client.get("/health/knowledge-base")
+    assert kb_post_publish.status_code == 200
+    assert kb_post_publish.json()["status"] == "ready"
+    assert kb_post_publish.json()["embedding_model"] == "gemini-embedding-2"
+    assert kb_post_publish.json()["embedding_dimensions"] == 384
+    assert kb_post_publish.json()["checks"] == {
+        "database": "ok",
+        "embedding": "ok",
+        "knowledge_base": "ok",
+    }
+
+    # Missing Google GenAI SDK fails embedding readiness
+    orig_find_spec = api.importlib.util.find_spec
+    monkeypatch.setattr(
+        api.importlib.util,
+        "find_spec",
+        lambda name: None if name == "google.genai" else orig_find_spec(name),
+    )
+    missing_sdk = client.get("/health/ready")
+    assert missing_sdk.status_code == 503
+    assert missing_sdk.json()["checks"]["embedding"] == "unavailable"
+    assert client.get("/health/knowledge-base").status_code == 503
 
 
-def test_database_readiness_fails_when_no_active_corpus_for_embedding_model(monkeypatch):
-    class _NoCorpusCursor:
-        def __init__(self):
-            self.calls = 0
+def test_database_and_knowledge_base_readiness_separation(monkeypatch):
+    class _DualProbeCursor:
+        def __init__(self, corpus_present: bool):
+            self.corpus_present = corpus_present
+            self.queries = []
 
         def __enter__(self):
             return self
@@ -1798,12 +1835,18 @@ def test_database_readiness_fails_when_no_active_corpus_for_embedding_model(monk
             return False
 
         def execute(self, sql, params=None):
-            self.calls += 1
+            self.queries.append((sql, params))
 
         def fetchone(self):
-            return (1,) if self.calls == 1 else (False,)
+            sql, _params = self.queries[-1]
+            if sql == "SELECT 1":
+                return (1,)
+            return (self.corpus_present,)
 
-    class _NoCorpusConn:
+    class _DualProbeConn:
+        def __init__(self, corpus_present: bool):
+            self.corpus_present = corpus_present
+
         def __enter__(self):
             return self
 
@@ -1811,9 +1854,8 @@ def test_database_readiness_fails_when_no_active_corpus_for_embedding_model(monk
             return False
 
         def cursor(self):
-            return _NoCorpusCursor()
+            return _DualProbeCursor(self.corpus_present)
 
-    monkeypatch.setattr("psycopg.connect", lambda *_a, **_kw: _NoCorpusConn())
     for attr in (
         "RAG_SOC_READER_DB_URL",
         "RAG_SECURITY_READER_DB_URL",
@@ -1826,4 +1868,165 @@ def test_database_readiness_fails_when_no_active_corpus_for_embedding_model(monk
             "postgresql://reader:pw@db.example.com:5432/postgres?sslmode=require",
         )
     monkeypatch.setattr(api.settings, "EMBEDDING_MODEL", "gemini-embedding-2")
+    monkeypatch.setattr(api.settings, "EMBEDDING_DIMENSIONS", 384)
+
+    # Pre-publication: DB connectivity succeeds even with 0 active Gemini chunks,
+    # while knowledge-base readiness reports False.
+    monkeypatch.setattr("psycopg.connect", lambda *_a, **_kw: _DualProbeConn(False))
+    assert api._check_database_readiness(2.0) is True
+    assert api._check_knowledge_base_readiness(2.0) is False
+
+    # Post-publication: knowledge-base readiness returns True.
+    monkeypatch.setattr("psycopg.connect", lambda *_a, **_kw: _DualProbeConn(True))
+    assert api._check_knowledge_base_readiness(2.0) is True
+
+    # Database unavailable: both fail closed.
+    def _db_down(*_a, **_kw):
+        raise ConnectionError("db down")
+
+    monkeypatch.setattr("psycopg.connect", _db_down)
     assert api._check_database_readiness(2.0) is False
+    assert api._check_knowledge_base_readiness(2.0) is False
+
+
+def test_chat_returns_503_when_active_gemini_knowledge_base_is_empty(client, monkeypatch):
+    from src.vector_store import SupabaseVectorStore
+
+    class _EmptyCorpusConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None):
+            class _Res:
+                def __init__(self, one):
+                    self._one = one
+
+                def fetchall(self):
+                    return []
+
+                def fetchone(self):
+                    return self._one
+
+            if "EXISTS" in sql:
+                return _Res((False,))
+            return _Res(None)
+
+    class _FakeEmbeddings:
+        def embed_query(self, _text):
+            return [0.1] * 384
+
+    for attr in (
+        "RAG_SOC_READER_DB_URL",
+        "RAG_SECURITY_READER_DB_URL",
+        "RAG_IT_READER_DB_URL",
+        "RAG_ADMIN_READER_DB_URL",
+    ):
+        monkeypatch.setattr(
+            api.settings,
+            attr,
+            "postgresql://reader:pw@db.example.com:5432/postgres?sslmode=require",
+        )
+    monkeypatch.setattr(api.settings, "EMBEDDING_PROVIDER", "gemini")
+    monkeypatch.setattr(api.settings, "EMBEDDING_MODEL", "gemini-embedding-2")
+    monkeypatch.setattr(api.settings, "EMBEDDING_DIMENSIONS", 384)
+    monkeypatch.setattr("src.vector_store.get_embedding_model", lambda: _FakeEmbeddings())
+    monkeypatch.setattr("src.vector_store.register_vector", lambda _conn: None)
+    monkeypatch.setattr("psycopg.connect", lambda **_kw: _EmptyCorpusConn())
+
+    set_identity(role="soc_analyst", status="approved")
+    resp = client.post(
+        "/api/v1/chat",
+        json={"question": "What are SOC containment procedures?"},
+    )
+    assert resp.status_code == 503
+    assert "temporarily unavailable" in resp.json()["detail"].lower()
+
+
+@pytest.mark.parametrize(
+    "role_name",
+    ["soc_analyst", "security_engineer", "it_operations", "super_admin"],
+)
+def test_chat_gemini_all_four_roles_with_mocked_services(client, monkeypatch, role_name):
+    from src import rag_pipeline
+
+    class _FakeRoleConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None):
+            class _Res:
+                def __init__(self, rows):
+                    self._rows = rows
+
+                def fetchall(self):
+                    return self._rows
+
+                def fetchone(self):
+                    return (True,)
+
+            if "SET search_path" in sql:
+                return _Res([])
+            assert "AND embedding_model = %s" in sql
+            assert params[1] == role_name
+            assert params[2] == "gemini-embedding-2"
+            row = (
+                f"Authoritative {role_name} runbook guidance for containment.",
+                f"role_{role_name}.pdf",
+                1,
+                0,
+                "role",
+                [role_name],
+                "approved",
+                True,
+                "c" * 64,
+                "gemini-embedding-2",
+                {"embedding_dimensions": 384},
+                0.15,
+            )
+            return _Res([row])
+
+    class _FakeEmbeddings:
+        def embed_query(self, _text):
+            return [0.1] * 384
+
+    class _FakeLLMResponse:
+        content = f"Grounded answer for {role_name} from [Source 1]."
+
+    class _FakeLLM:
+        def invoke(self, _messages):
+            return _FakeLLMResponse()
+
+    for attr in (
+        "RAG_SOC_READER_DB_URL",
+        "RAG_SECURITY_READER_DB_URL",
+        "RAG_IT_READER_DB_URL",
+        "RAG_ADMIN_READER_DB_URL",
+    ):
+        monkeypatch.setattr(
+            api.settings,
+            attr,
+            "postgresql://reader:pw@db.example.com:5432/postgres?sslmode=require",
+        )
+    monkeypatch.setattr(api.settings, "EMBEDDING_PROVIDER", "gemini")
+    monkeypatch.setattr(api.settings, "EMBEDDING_MODEL", "gemini-embedding-2")
+    monkeypatch.setattr(api.settings, "EMBEDDING_DIMENSIONS", 384)
+    monkeypatch.setattr("src.vector_store.get_embedding_model", lambda: _FakeEmbeddings())
+    monkeypatch.setattr("src.vector_store.register_vector", lambda _conn: None)
+    monkeypatch.setattr("psycopg.connect", lambda **_kw: _FakeRoleConn())
+    monkeypatch.setattr(rag_pipeline, "get_llm", lambda: _FakeLLM())
+
+    set_identity(role=role_name, status="approved", user_id=f"user-{role_name}")
+    resp = client.post(
+        "/api/v1/chat",
+        json={"question": "What are the containment steps?"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["retrieved_chunks"] == 1
+    assert body["sources"][0]["source"] == f"role_{role_name}.pdf"
