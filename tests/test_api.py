@@ -2030,3 +2030,80 @@ def test_chat_gemini_all_four_roles_with_mocked_services(client, monkeypatch, ro
     body = resp.json()
     assert body["retrieved_chunks"] == 1
     assert body["sources"][0]["source"] == f"role_{role_name}.pdf"
+
+
+def test_knowledge_base_readiness_resolves_extensions_vector_dims(client, monkeypatch):
+    class _SearchPathCursor:
+        def __init__(self):
+            self.has_extensions_in_search_path = False
+            self.last_result = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None):
+            if sql == "SELECT 1":
+                self.last_result = (1,)
+                return
+            if "SET search_path" in sql and "extensions" in sql:
+                self.has_extensions_in_search_path = True
+                self.last_result = None
+                return
+            if "vector_dims(" in sql and "extensions.vector_dims(" not in sql and not self.has_extensions_in_search_path:
+                raise RuntimeError("function vector_dims(extensions.vector) does not exist")
+            assert params == ("gemini-embedding-2", 384)
+            self.last_result = (True,)
+
+        def fetchone(self):
+            return self.last_result
+
+    class _SearchPathConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def cursor(self):
+            return _SearchPathCursor()
+
+    monkeypatch.setattr(api.settings, "READINESS_CACHE_TTL_SECONDS", 0.0)
+    monkeypatch.setattr(api, "_check_auth_config_readiness", lambda: True)
+    monkeypatch.setattr(api, "_check_llm_config_readiness", lambda: True)
+    monkeypatch.setattr(api, "_check_jwks_readiness", lambda _timeout: True)
+    for attr in (
+        "RAG_SOC_READER_DB_URL",
+        "RAG_SECURITY_READER_DB_URL",
+        "RAG_IT_READER_DB_URL",
+        "RAG_ADMIN_READER_DB_URL",
+    ):
+        monkeypatch.setattr(
+            api.settings,
+            attr,
+            "postgresql://reader:pw@db.example.com:5432/postgres?sslmode=require",
+        )
+    monkeypatch.setattr(api.settings, "EMBEDDING_PROVIDER", "gemini")
+    monkeypatch.setattr(api.settings, "EMBEDDING_MODEL", "gemini-embedding-2")
+    monkeypatch.setattr(api.settings, "EMBEDDING_DIMENSIONS", 384)
+    monkeypatch.setattr(api.settings, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr("psycopg.connect", lambda *_a, **_kw: _SearchPathConn())
+
+    assert api._check_knowledge_base_readiness(2.0) is True
+
+    ready_resp = client.get("/health/ready")
+    assert ready_resp.status_code == 200
+    assert ready_resp.json()["knowledge_base"] == "ready"
+
+    kb_resp = client.get("/health/knowledge-base")
+    assert kb_resp.status_code == 200
+    assert kb_resp.json()["status"] == "ready"
+    assert kb_resp.json()["embedding_model"] == "gemini-embedding-2"
+    assert kb_resp.json()["embedding_dimensions"] == 384
+    assert kb_resp.json()["checks"] == {
+        "database": "ok",
+        "embedding": "ok",
+        "knowledge_base": "ok",
+    }

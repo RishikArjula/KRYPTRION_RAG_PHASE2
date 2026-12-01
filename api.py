@@ -375,6 +375,7 @@ def _check_knowledge_base_readiness(timeout_seconds: float) -> bool:
             return False
         with _open_reader_readiness_connection(timeout_seconds) as connection:
             with connection.cursor() as cursor:
+                cursor.execute("SET search_path TO extensions, rag, public")
                 cursor.execute(
                     """
                     SELECT EXISTS (
@@ -383,7 +384,7 @@ def _check_knowledge_base_readiness(timeout_seconds: float) -> bool:
                         WHERE classification_status = 'approved'
                           AND is_active = TRUE
                           AND embedding_model = %s
-                          AND vector_dims(embedding) = %s
+                          AND extensions.vector_dims(embedding) = %s
                     )
                     """,
                     (settings.EMBEDDING_MODEL, settings.EMBEDDING_DIMENSIONS),
