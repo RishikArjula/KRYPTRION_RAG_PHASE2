@@ -1848,3 +1848,26 @@ def test_because_clause_split_and_restriction_discovery_safeguards(monkeypatch):
     )
     assert res_bypass_contra["retrieved_chunks"] == 0
     assert calls_bypass_contra["llm"] == 0
+
+
+def test_get_llm_uses_gpt_oss_120b_default_model(monkeypatch):
+    from src.config import Settings
+
+    fresh = Settings(_env_file=None)
+    assert fresh.GROQ_MODEL == "openai/gpt-oss-120b"
+
+    captured = {}
+
+    class _FakeChatGroq:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(rag_pipeline, "ChatGroq", _FakeChatGroq)
+    monkeypatch.setattr(rag_pipeline.settings, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(rag_pipeline.settings, "GROQ_API_KEY", "test-groq-key")
+    monkeypatch.setattr(rag_pipeline.settings, "GROQ_MODEL", fresh.GROQ_MODEL)
+    monkeypatch.setattr(rag_pipeline.settings, "LLM_TEMPERATURE", 0.0)
+
+    rag_pipeline.get_llm()
+    assert captured["model"] == "openai/gpt-oss-120b"
+    assert captured["temperature"] == 0.0

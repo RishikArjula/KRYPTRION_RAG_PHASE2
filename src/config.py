@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     # LLM provider
     LLM_PROVIDER: str = "groq"
     GROQ_API_KEY: str = ""
-    GROQ_MODEL: str = "llama-3.3-70b-versatile"
+    GROQ_MODEL: str = "openai/gpt-oss-120b"
     XAI_API_KEY: str = ""
     XAI_MODEL: str = "grok-3"
     LLM_TEMPERATURE: float = Field(default=0.0, ge=0.0, le=2.0)
