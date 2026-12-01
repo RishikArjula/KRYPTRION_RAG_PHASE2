@@ -10,6 +10,8 @@ BEGIN;
 --    rag_submission_owner-owned functions can check whether a document version
 --    uses a given embedding_model without direct SELECT access on staging/chunks.
 
+SET LOCAL ROLE rag_approval_owner;
+
 CREATE OR REPLACE FUNCTION rag._document_version_uses_embedding_model(
     p_document_id uuid,
     p_document_version integer,
@@ -61,10 +63,28 @@ $function$;
 ALTER FUNCTION rag._document_version_uses_embedding_model(uuid, integer, text)
     OWNER TO rag_approval_owner;
 
+REVOKE ALL ON FUNCTION rag._document_version_uses_embedding_model(uuid, integer, text) FROM PUBLIC;
+
+DO $$
+DECLARE
+    v_role text;
+BEGIN
+    FOREACH v_role IN ARRAY ARRAY['anon', 'authenticated', 'service_role'] LOOP
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+            EXECUTE format('REVOKE ALL ON FUNCTION rag._document_version_uses_embedding_model(uuid, integer, text) FROM %I', v_role);
+        END IF;
+    END LOOP;
+END $$;
+
+GRANT EXECUTE ON FUNCTION rag._document_version_uses_embedding_model(uuid, integer, text)
+    TO rag_submission_owner;
+
 
 -- 1. Update rag.check_duplicate_document() with optional p_embedding_model
 --    so cross-model re-ingestion (e.g. MiniLM -> gemini-embedding-2) is
 --    permitted while same-model duplicate uploads remain rejected.
+
+SET LOCAL ROLE rag_submission_owner;
 
 DROP FUNCTION IF EXISTS rag.check_duplicate_document(text, text, text);
 
@@ -468,9 +488,31 @@ $function$;
 ALTER FUNCTION rag.stage_document_draft(text, text, text, text[], text, text, uuid, jsonb, jsonb, uuid)
     OWNER TO rag_submission_owner;
 
+REVOKE ALL ON FUNCTION rag.check_duplicate_document(text, text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION rag.stage_document_draft(text, text, text, text[], text, text, uuid, jsonb, jsonb, uuid) FROM PUBLIC;
+
+DO $$
+DECLARE
+    v_role text;
+BEGIN
+    FOREACH v_role IN ARRAY ARRAY['anon', 'authenticated', 'service_role'] LOOP
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+            EXECUTE format('REVOKE ALL ON FUNCTION rag.check_duplicate_document(text, text, text, text) FROM %I', v_role);
+            EXECUTE format('REVOKE ALL ON FUNCTION rag.stage_document_draft(text, text, text, text[], text, text, uuid, jsonb, jsonb, uuid) FROM %I', v_role);
+        END IF;
+    END LOOP;
+END $$;
+
+GRANT EXECUTE ON FUNCTION rag.check_duplicate_document(text, text, text, text)
+    TO rag_ingest, rag_approval_executor;
+GRANT EXECUTE ON FUNCTION rag.stage_document_draft(text, text, text, text[], text, text, uuid, jsonb, jsonb, uuid)
+    TO rag_ingest;
+
 
 -- 3. Update rag._validate_staged_document_internal() to also enforce
 --    uniform non-empty embedding_model across all chunks in the staged document.
+
+SET LOCAL ROLE rag_approval_owner;
 
 CREATE OR REPLACE FUNCTION rag._validate_staged_document_internal(
     p_doc rag.document_registry,
@@ -732,11 +774,8 @@ ALTER FUNCTION rag.validate_release(uuid, uuid)
     OWNER TO rag_approval_owner;
 
 
--- 5. Preserve strict execute privileges on all replaced/added functions.
+-- 5. Preserve strict execute privileges on all approval-owned functions.
 
-REVOKE ALL ON FUNCTION rag._document_version_uses_embedding_model(uuid, integer, text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION rag.check_duplicate_document(text, text, text, text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION rag.stage_document_draft(text, text, text, text[], text, text, uuid, jsonb, jsonb, uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION rag._validate_staged_document_internal(rag.document_registry, uuid, jsonb) FROM PUBLIC;
 REVOKE ALL ON FUNCTION rag.validate_release(uuid, uuid) FROM PUBLIC;
 
@@ -746,22 +785,15 @@ DECLARE
 BEGIN
     FOREACH v_role IN ARRAY ARRAY['anon', 'authenticated', 'service_role'] LOOP
         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
-            EXECUTE format('REVOKE ALL ON FUNCTION rag._document_version_uses_embedding_model(uuid, integer, text) FROM %I', v_role);
-            EXECUTE format('REVOKE ALL ON FUNCTION rag.check_duplicate_document(text, text, text, text) FROM %I', v_role);
-            EXECUTE format('REVOKE ALL ON FUNCTION rag.stage_document_draft(text, text, text, text[], text, text, uuid, jsonb, jsonb, uuid) FROM %I', v_role);
             EXECUTE format('REVOKE ALL ON FUNCTION rag._validate_staged_document_internal(rag.document_registry, uuid, jsonb) FROM %I', v_role);
             EXECUTE format('REVOKE ALL ON FUNCTION rag.validate_release(uuid, uuid) FROM %I', v_role);
         END IF;
     END LOOP;
 END $$;
 
-GRANT EXECUTE ON FUNCTION rag._document_version_uses_embedding_model(uuid, integer, text)
-    TO rag_submission_owner;
-GRANT EXECUTE ON FUNCTION rag.check_duplicate_document(text, text, text, text)
-    TO rag_ingest, rag_approval_executor;
-GRANT EXECUTE ON FUNCTION rag.stage_document_draft(text, text, text, text[], text, text, uuid, jsonb, jsonb, uuid)
-    TO rag_ingest;
 GRANT EXECUTE ON FUNCTION rag.validate_release(uuid, uuid)
     TO rag_approval_executor;
+
+RESET ROLE;
 
 COMMIT;
