@@ -19,14 +19,18 @@ from src.access_control import (
 )
 from src.classification import validate_document_metadata
 from src.config import settings
+from src.diagnostics import PipelineStageError, format_safe_error_fields
 from src.embeddings import get_embedding_model
 
 
 logger = logging.getLogger(__name__)
 
 
-class KnowledgeBaseNotReadyError(RuntimeError):
+class KnowledgeBaseNotReadyError(PipelineStageError):
     """Raised when no active approved chunks exist for the active embedding model."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, stage="knowledge_base_not_ready")
 
 
 def _parse_reader_database_url(database_url: str) -> dict:
@@ -89,7 +93,17 @@ class SupabaseVectorStore:
             )
 
         self.connection_parameters = _parse_reader_database_url(conninfo)
-        self.embeddings = get_embedding_model()
+        try:
+            self.embeddings = get_embedding_model()
+        except Exception as error:
+            logger.error(
+                "Embedding model initialization failed (%s)",
+                format_safe_error_fields(error, default_stage="embedding_init"),
+            )
+            raise PipelineStageError(
+                "Embedding provider initialization failed.",
+                stage="embedding_init",
+            ) from error
 
     @staticmethod
     def validate_chunk(document: Document, index: int) -> dict:
@@ -258,12 +272,15 @@ class SupabaseVectorStore:
         if isinstance(k, bool) or not isinstance(k, int) or k < 1:
             raise ValueError("Search result count must be positive.")
 
+        stage = "embedding_query"
         try:
             query_vector = self.embeddings.embed_query(query.strip())
             query_vector = self._validate_query_embedding(query_vector)
             vector = Vector(query_vector)
 
+            stage = "db_connect"
             with self._connect() as conn:
+                stage = "vector_search"
                 rows = conn.execute(
                     """
                     SELECT
@@ -388,10 +405,11 @@ class SupabaseVectorStore:
 
         except Exception as error:
             logger.error(
-                "Supabase vector search failed: %s",
-                type(error).__name__,
+                "Supabase vector search failed (%s)",
+                format_safe_error_fields(error, default_stage=stage),
             )
-            raise RuntimeError(
+            raise PipelineStageError(
                 "Supabase vector search failed. "
-                "Check the reader connection and database permissions."
+                "Check the reader connection and database permissions.",
+                stage=stage,
             ) from error

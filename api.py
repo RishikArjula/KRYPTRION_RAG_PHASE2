@@ -35,6 +35,7 @@ from src.config import (
     VALID_ROLES,
     settings,
 )
+from src.diagnostics import format_safe_error_fields
 from src.document_lifecycle import (
     DocumentLifecycleError,
     LifecycleNotFoundError,
@@ -963,8 +964,8 @@ async def chat(
         ) from error
     except RuntimeError as error:
         logger.error(
-            "RAG request failed: %s",
-            type(error).__name__,
+            "RAG request failed (%s)",
+            format_safe_error_fields(error, default_stage="rag_pipeline"),
         )
         raise HTTPException(
             status_code=503,

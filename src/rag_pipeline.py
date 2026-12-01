@@ -15,6 +15,11 @@ from src.access_control import (
     filter_authorized_documents,
 )
 from src.config import settings
+from src.diagnostics import (
+    PipelineStageError,
+    extract_safe_error_context,
+    format_safe_error_fields,
+)
 from src.prompts import build_rag_prompt
 from src.retriever import retrieve_documents
 from src.vector_store import SupabaseVectorStore
@@ -1812,15 +1817,18 @@ def answer_question(
     if not isinstance(question, str) or not question.strip():
         raise ValueError("A valid question is required.")
 
+    stage = "reader_config"
     try:
         # The authenticated server-side role selects the reader account.
         # The client cannot choose or override this connection.
         reader_connection = settings.get_reader_connection(role)
 
+        stage = "vector_store_init"
         vector_store = SupabaseVectorStore(
             conninfo=reader_connection
         )
 
+        stage = "retrieval"
         documents = retrieve_documents(
             vector_store=vector_store,
             question=question.strip(),
@@ -1828,6 +1836,7 @@ def answer_question(
         )
 
         # Defense in depth: authorize again before prompt construction.
+        stage = "evidence_filter"
         documents = filter_authorized_documents(
             documents,
             role,
@@ -1847,15 +1856,19 @@ def answer_question(
                 "retrieved_chunks": 0,
             }
 
+        stage = "prompt_build"
         messages = build_rag_prompt(
             question=question,
             documents=documents,
             user_role=role,
         )
 
+        stage = "llm_init"
         llm = get_llm()
+        stage = "llm_invoke"
         response = llm.invoke(messages)
 
+        stage = "llm_response"
         answer = getattr(response, "content", None)
 
         if not isinstance(answer, str) or not answer.strip():
@@ -1873,11 +1886,13 @@ def answer_question(
         raise
 
     except Exception as error:
+        ctx = extract_safe_error_context(error, default_stage=stage)
         logger.error(
-            "KRYPTRION RAG pipeline failed: %s",
-            type(error).__name__,
+            "KRYPTRION RAG pipeline failed (%s)",
+            format_safe_error_fields(error, default_stage=stage),
         )
 
-        raise RuntimeError(
-            "The RAG pipeline could not complete the request."
+        raise PipelineStageError(
+            "The RAG pipeline could not complete the request.",
+            stage=str(ctx["stage"]),
         ) from error

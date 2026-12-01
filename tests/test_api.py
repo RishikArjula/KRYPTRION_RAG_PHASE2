@@ -2107,3 +2107,206 @@ def test_knowledge_base_readiness_resolves_extensions_vector_dims(client, monkey
         "embedding": "ok",
         "knowledge_base": "ok",
     }
+
+
+def _configure_chat_test_settings(monkeypatch):
+    for attr in (
+        "RAG_SOC_READER_DB_URL",
+        "RAG_SECURITY_READER_DB_URL",
+        "RAG_IT_READER_DB_URL",
+        "RAG_ADMIN_READER_DB_URL",
+    ):
+        monkeypatch.setattr(
+            api.settings,
+            attr,
+            "postgresql://reader:pw@db.example.com:5432/postgres?sslmode=require",
+        )
+    monkeypatch.setattr(api.settings, "EMBEDDING_PROVIDER", "gemini")
+    monkeypatch.setattr(api.settings, "EMBEDDING_MODEL", "gemini-embedding-2")
+    monkeypatch.setattr(api.settings, "EMBEDDING_DIMENSIONS", 384)
+
+
+def test_chat_logs_sanitized_gemini_embedding_failure(client, monkeypatch, caplog):
+    class _FakeGeminiError(Exception):
+        def __init__(self):
+            super().__init__("API error with GEMINI_SECRET_999 for query")
+            self.code = 403
+
+    class _FailingEmbeddings:
+        def embed_query(self, _text):
+            raise _FakeGeminiError()
+
+    _configure_chat_test_settings(monkeypatch)
+    monkeypatch.setattr("src.vector_store.get_embedding_model", lambda: _FailingEmbeddings())
+
+    set_identity(role="soc_analyst", status="approved", user_id="user-gem-err")
+    with caplog.at_level("ERROR"):
+        resp = client.post(
+            "/api/v1/chat",
+            json={"question": "SECRET_USER_QUESTION_TOKEN check?"},
+        )
+
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "The RAG service is temporarily unavailable."}
+    assert "stage=embedding_query" in caplog.text
+    assert "root_error=_FakeGeminiError" in caplog.text
+    assert "status_code=403" in caplog.text
+    assert "GEMINI_SECRET_999" not in caplog.text
+    assert "SECRET_USER_QUESTION_TOKEN" not in caplog.text
+
+
+def test_chat_logs_sanitized_role_db_connection_failure(client, monkeypatch, caplog):
+    class _FakeEmbeddings:
+        def embed_query(self, _text):
+            return [0.1] * 384
+
+    class _FakeDbAuthError(Exception):
+        def __init__(self):
+            super().__init__(
+                "password authentication failed for postgresql://sec:DbSecretPw@db.host/db"
+            )
+            self.sqlstate = "28P01"
+
+    _configure_chat_test_settings(monkeypatch)
+    monkeypatch.setattr("src.vector_store.get_embedding_model", lambda: _FakeEmbeddings())
+    monkeypatch.setattr(
+        "psycopg.connect",
+        lambda **_kw: (_ for _ in ()).throw(_FakeDbAuthError()),
+    )
+
+    set_identity(role="security_engineer", status="approved", user_id="user-db-err")
+    with caplog.at_level("ERROR"):
+        resp = client.post(
+            "/api/v1/chat",
+            json={"question": "SECRET_SEC_QUESTION architecture?"},
+        )
+
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "The RAG service is temporarily unavailable."}
+    assert "stage=db_connect" in caplog.text
+    assert "root_error=_FakeDbAuthError" in caplog.text
+    assert "sqlstate=28P01" in caplog.text
+    assert "DbSecretPw" not in caplog.text
+    assert "postgresql://" not in caplog.text
+    assert "SECRET_SEC_QUESTION" not in caplog.text
+
+
+def test_chat_logs_sanitized_empty_knowledge_base_stage(client, monkeypatch, caplog):
+    class _FakeEmbeddings:
+        def embed_query(self, _text):
+            return [0.1] * 384
+
+    class _EmptyRes:
+        def __init__(self, one=None):
+            self._one = one
+
+        def fetchall(self):
+            return []
+
+        def fetchone(self):
+            return self._one
+
+    class _EmptyConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None):
+            if "EXISTS" in sql:
+                return _EmptyRes((False,))
+            return _EmptyRes()
+
+    _configure_chat_test_settings(monkeypatch)
+    monkeypatch.setattr("src.vector_store.get_embedding_model", lambda: _FakeEmbeddings())
+    monkeypatch.setattr("src.vector_store.register_vector", lambda _conn: None)
+    monkeypatch.setattr("psycopg.connect", lambda **_kw: _EmptyConn())
+
+    set_identity(role="it_operations", status="approved", user_id="user-empty-kb")
+    with caplog.at_level("ERROR"):
+        resp = client.post(
+            "/api/v1/chat",
+            json={"question": "SECRET_IT_QUESTION backup?"},
+        )
+
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "The RAG service is temporarily unavailable."}
+    assert "stage=knowledge_base_not_ready" in caplog.text
+    assert "root_error=KnowledgeBaseNotReadyError" in caplog.text
+    assert "SECRET_IT_QUESTION" not in caplog.text
+
+
+def test_chat_logs_sanitized_groq_llm_failure(client, monkeypatch, caplog):
+    from src import rag_pipeline
+
+    class _FakeEmbeddings:
+        def embed_query(self, _text):
+            return [0.1] * 384
+
+    class _RoleConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None):
+            class _Res:
+                def __init__(self, rows):
+                    self._rows = rows
+
+                def fetchall(self):
+                    return self._rows
+
+                def fetchone(self):
+                    return (True,)
+
+            if "SET search_path" in sql:
+                return _Res([])
+            row = (
+                "RESTRICTED_CHUNK_SECRET_BODY containment steps runbook.",
+                "role_super_admin.pdf",
+                1,
+                0,
+                "role",
+                ["super_admin"],
+                "approved",
+                True,
+                "d" * 64,
+                "gemini-embedding-2",
+                {"embedding_dimensions": 384},
+                0.1,
+            )
+            return _Res([row])
+
+    class _FakeGroqError(Exception):
+        def __init__(self):
+            super().__init__("Groq failure GROQ_SECRET_XYZ on prompt")
+            self.status_code = 429
+
+    class _FailingLLM:
+        def invoke(self, _messages):
+            raise _FakeGroqError()
+
+    _configure_chat_test_settings(monkeypatch)
+    monkeypatch.setattr("src.vector_store.get_embedding_model", lambda: _FakeEmbeddings())
+    monkeypatch.setattr("src.vector_store.register_vector", lambda _conn: None)
+    monkeypatch.setattr("psycopg.connect", lambda **_kw: _RoleConn())
+    monkeypatch.setattr(rag_pipeline, "get_llm", lambda: _FailingLLM())
+
+    set_identity(role="super_admin", status="approved", user_id="user-groq-err")
+    with caplog.at_level("ERROR"):
+        resp = client.post(
+            "/api/v1/chat",
+            json={"question": "What are the containment steps?"},
+        )
+
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "The RAG service is temporarily unavailable."}
+    assert "stage=llm_invoke" in caplog.text
+    assert "root_error=_FakeGroqError" in caplog.text
+    assert "status_code=429" in caplog.text
+    assert "GROQ_SECRET_XYZ" not in caplog.text
+    assert "RESTRICTED_CHUNK_SECRET_BODY" not in caplog.text
+    assert "containment steps" not in caplog.text
