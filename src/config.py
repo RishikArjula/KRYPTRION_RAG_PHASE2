@@ -9,6 +9,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 BASE_DIR = Path(__file__).resolve().parents[1]
 
 SUPPORTED_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+GEMINI_EMBEDDING_MODEL = "gemini-embedding-2"
+SUPPORTED_EMBEDDING_PROVIDERS = {"huggingface", "gemini"}
 SUPPORTED_EMBEDDING_DIMENSIONS = 384
 
 VALID_ROLES = {
@@ -45,8 +47,10 @@ class Settings(BaseSettings):
     LLM_TEMPERATURE: float = Field(default=0.0, ge=0.0, le=2.0)
 
     # Embeddings
+    EMBEDDING_PROVIDER: str = "huggingface"
     EMBEDDING_MODEL: str = SUPPORTED_EMBEDDING_MODEL
     EMBEDDING_DIMENSIONS: int = SUPPORTED_EMBEDDING_DIMENSIONS
+    GEMINI_API_KEY: str = ""
 
     # Document processing
     CHUNK_SIZE: int = Field(default=1000, gt=0)
@@ -155,6 +159,13 @@ class Settings(BaseSettings):
             return value.strip().lower()
         return value
 
+    @field_validator("EMBEDDING_PROVIDER", mode="before")
+    @classmethod
+    def normalize_embedding_provider(cls, value):
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
     @field_validator("EMBEDDING_MODEL", mode="before")
     @classmethod
     def normalize_embedding_model(cls, value):
@@ -174,7 +185,19 @@ class Settings(BaseSettings):
                 "LLM_PROVIDER must be either 'groq' or 'xai'."
             )
 
-        if self.EMBEDDING_MODEL != SUPPORTED_EMBEDDING_MODEL:
+        if self.EMBEDDING_PROVIDER not in SUPPORTED_EMBEDDING_PROVIDERS:
+            raise ValueError(
+                "EMBEDDING_PROVIDER must be either 'huggingface' or 'gemini'."
+            )
+
+        if self.EMBEDDING_PROVIDER == "gemini":
+            if self.EMBEDDING_MODEL == SUPPORTED_EMBEDDING_MODEL:
+                self.EMBEDDING_MODEL = GEMINI_EMBEDDING_MODEL
+            if self.EMBEDDING_MODEL != GEMINI_EMBEDDING_MODEL:
+                raise ValueError(
+                    "Unsupported Gemini embedding model for the current RAG database."
+                )
+        elif self.EMBEDDING_MODEL != SUPPORTED_EMBEDDING_MODEL:
             raise ValueError(
                 "Unsupported embedding model for the current RAG database."
             )

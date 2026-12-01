@@ -139,3 +139,88 @@ def test_similarity_search_sanitizes_exception_logging(
     assert "RuntimeError" in caplog.text
     assert "SuperSecretPassword123" not in caplog.text
     assert "postgresql://" not in caplog.text
+
+
+def test_similarity_search_filters_by_embedding_model_and_blocks_cross_model(monkeypatch):
+    executed_queries = []
+
+    class _FakeEmbeddings:
+        def embed_query(self, _query: str):
+            return valid_embedding()
+
+    class _FakeExecResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    class _FakeConn:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None):
+            executed_queries.append((sql, params))
+            if "SET search_path" in sql:
+                return _FakeExecResult([])
+            # Simulate SQL WHERE embedding_model = %s filtering
+            model_filter = params[2]
+            return _FakeExecResult([r for r in self._rows if r[9] == model_filter])
+
+    minilm_row = (
+        "MiniLM defense in depth content.",
+        "shared.pdf",
+        2,
+        0,
+        "shared",
+        ["soc_analyst", "security_engineer", "it_operations", "super_admin"],
+        "approved",
+        True,
+        "a" * 64,
+        "sentence-transformers/all-MiniLM-L6-v2",
+        {"embedding_dimensions": 384},
+        0.2,
+    )
+    gemini_row = (
+        "Gemini defense in depth content.",
+        "shared.pdf",
+        2,
+        0,
+        "shared",
+        ["soc_analyst", "security_engineer", "it_operations", "super_admin"],
+        "approved",
+        True,
+        "b" * 64,
+        "gemini-embedding-2",
+        {"embedding_dimensions": 384},
+        0.2,
+    )
+
+    monkeypatch.setattr("src.vector_store.get_embedding_model", lambda: _FakeEmbeddings())
+    monkeypatch.setattr("src.vector_store.register_vector", lambda _conn: None)
+    monkeypatch.setattr("psycopg.connect", lambda **_kw: _FakeConn([minilm_row, gemini_row]))
+
+    store = SupabaseVectorStore(
+        "postgresql://reader:secret@db.example.com:5432/postgres?sslmode=require"
+    )
+
+    # MiniLM query retrieves only MiniLM row
+    monkeypatch.setattr("src.vector_store.settings.EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+    minilm_docs = store.similarity_search("What is defense in depth?", user_role="soc_analyst", k=4)
+    assert len(minilm_docs) == 1
+    assert minilm_docs[0].metadata["embedding_model"] == "sentence-transformers/all-MiniLM-L6-v2"
+    assert "AND embedding_model = %s" in executed_queries[-1][0]
+    assert executed_queries[-1][1][2] == "sentence-transformers/all-MiniLM-L6-v2"
+
+    # Gemini query retrieves only Gemini row
+    monkeypatch.setattr("src.vector_store.settings.EMBEDDING_MODEL", "gemini-embedding-2")
+    gemini_docs = store.similarity_search("What is defense in depth?", user_role="soc_analyst", k=4)
+    assert len(gemini_docs) == 1
+    assert gemini_docs[0].metadata["embedding_model"] == "gemini-embedding-2"
+    assert executed_queries[-1][1][2] == "gemini-embedding-2"

@@ -9,6 +9,7 @@ import importlib.util
 import json
 import logging
 import math
+import os
 import threading
 import time
 import urllib.error
@@ -28,6 +29,7 @@ from src.approval import ApprovalExecutionError, approve_document
 from src.auth import get_current_identity
 from src.classification import validate_document_metadata
 from src.config import (
+    GEMINI_EMBEDDING_MODEL,
     SUPPORTED_EMBEDDING_DIMENSIONS,
     SUPPORTED_EMBEDDING_MODEL,
     VALID_ROLES,
@@ -350,8 +352,23 @@ def _check_database_readiness(timeout_seconds: float) -> bool:
         ) as connection:
             with connection.cursor() as cursor:
                 cursor.execute("SELECT 1")
-                row = cursor.fetchone()
-        return row is not None
+                alive = cursor.fetchone()
+                if alive is None:
+                    return False
+                cursor.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM rag.document_chunks
+                        WHERE classification_status = 'approved'
+                          AND is_active = TRUE
+                          AND embedding_model = %s
+                    )
+                    """,
+                    (settings.EMBEDDING_MODEL,),
+                )
+                corpus_row = cursor.fetchone()
+        return bool(corpus_row and corpus_row[0])
     except Exception as error:
         logger.warning(
             "Database readiness check failed: %s",
@@ -362,9 +379,17 @@ def _check_database_readiness(timeout_seconds: float) -> bool:
 
 def _check_embedding_readiness() -> bool:
     try:
+        if settings.EMBEDDING_DIMENSIONS != SUPPORTED_EMBEDDING_DIMENSIONS:
+            return False
+        if settings.EMBEDDING_PROVIDER == "gemini":
+            gemini_key = settings.GEMINI_API_KEY or os.environ.get("GEMINI_API_KEY", "")
+            return (
+                settings.EMBEDDING_MODEL == GEMINI_EMBEDDING_MODEL
+                and importlib.util.find_spec("google.genai") is not None
+                and _is_configured_secret(gemini_key)
+            )
         return (
             settings.EMBEDDING_MODEL == SUPPORTED_EMBEDDING_MODEL
-            and settings.EMBEDDING_DIMENSIONS == SUPPORTED_EMBEDDING_DIMENSIONS
             and importlib.util.find_spec("sentence_transformers") is not None
         )
     except Exception as error:
@@ -841,7 +866,8 @@ async def chat(
     identity: dict = Depends(enforce_chat_rate_limit),
 ):
     try:
-        return answer_question(
+        return await run_in_threadpool(
+            answer_question,
             question=request.question,
             user_role=identity["role"],
             account_status=identity["account_status"],

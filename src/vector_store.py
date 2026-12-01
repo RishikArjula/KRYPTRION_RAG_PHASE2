@@ -280,6 +280,7 @@ class SupabaseVectorStore:
                       AND is_active = TRUE
                       AND allowed_roles @> ARRAY[%s]::text[]
                       AND access_scope IN ('shared', 'role')
+                      AND embedding_model = %s
                       AND embedding <=> %s <= %s
                     ORDER BY embedding <=> %s
                     LIMIT %s
@@ -287,6 +288,7 @@ class SupabaseVectorStore:
                     (
                         vector,
                         role,
+                        settings.EMBEDDING_MODEL,
                         vector,
                         settings.RETRIEVER_MAX_DISTANCE,
                         vector,

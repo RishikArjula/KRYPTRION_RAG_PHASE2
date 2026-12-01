@@ -1107,17 +1107,28 @@ def test_readiness_database_requires_all_role_readers_and_skips_privileged_urls(
     connect_calls = []
 
     class FakeCursor:
+        def __init__(self, corpus_present: bool = True):
+            self.corpus_present = corpus_present
+            self.queries = []
+
         def __enter__(self):
             return self
 
         def __exit__(self, *_args):
             return False
 
-        def execute(self, sql):
-            assert sql == "SELECT 1"
+        def execute(self, sql, params=None):
+            self.queries.append((sql, params))
+            if params is None:
+                assert sql == "SELECT 1"
+            else:
+                assert "embedding_model = %s" in sql
+                assert params == (api.settings.EMBEDDING_MODEL,)
 
         def fetchone(self):
-            return (1,)
+            if len(self.queries) == 1:
+                return (1,)
+            return (self.corpus_present,)
 
     class FakeConnection:
         def __enter__(self):
@@ -1751,3 +1762,68 @@ def test_head_probes_and_nonblocking_embedding_readiness(client, monkeypatch):
     for path in ("/", "/health", "/health/live", "/health/ready", "/ready"):
         resp = client.head(path)
         assert resp.status_code == 200, path
+
+
+def test_gemini_readiness_checks_without_external_calls(client, monkeypatch):
+    monkeypatch.setattr(api.settings, "READINESS_CACHE_TTL_SECONDS", 0.0)
+    monkeypatch.setattr(api, "_check_auth_config_readiness", lambda: True)
+    monkeypatch.setattr(api, "_check_llm_config_readiness", lambda: True)
+    monkeypatch.setattr(api, "_check_jwks_readiness", lambda _timeout: True)
+    monkeypatch.setattr(api, "_check_database_readiness", lambda _timeout: True)
+    monkeypatch.setattr(api.settings, "EMBEDDING_PROVIDER", "gemini")
+    monkeypatch.setattr(api.settings, "EMBEDDING_MODEL", "gemini-embedding-2")
+    monkeypatch.setattr(api.settings, "EMBEDDING_DIMENSIONS", 384)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    monkeypatch.setattr(api.settings, "GEMINI_API_KEY", "")
+    not_ready = client.get("/health/ready")
+    assert not_ready.status_code == 503
+    assert not_ready.json()["checks"]["embedding"] == "unavailable"
+
+    monkeypatch.setattr(api.settings, "GEMINI_API_KEY", "test-gemini-key")
+    ready = client.get("/health/ready")
+    assert ready.status_code == 200
+    assert ready.json()["checks"]["embedding"] == "ok"
+
+
+def test_database_readiness_fails_when_no_active_corpus_for_embedding_model(monkeypatch):
+    class _NoCorpusCursor:
+        def __init__(self):
+            self.calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None):
+            self.calls += 1
+
+        def fetchone(self):
+            return (1,) if self.calls == 1 else (False,)
+
+    class _NoCorpusConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def cursor(self):
+            return _NoCorpusCursor()
+
+    monkeypatch.setattr("psycopg.connect", lambda *_a, **_kw: _NoCorpusConn())
+    for attr in (
+        "RAG_SOC_READER_DB_URL",
+        "RAG_SECURITY_READER_DB_URL",
+        "RAG_IT_READER_DB_URL",
+        "RAG_ADMIN_READER_DB_URL",
+    ):
+        monkeypatch.setattr(
+            api.settings,
+            attr,
+            "postgresql://reader:pw@db.example.com:5432/postgres?sslmode=require",
+        )
+    monkeypatch.setattr(api.settings, "EMBEDDING_MODEL", "gemini-embedding-2")
+    assert api._check_database_readiness(2.0) is False

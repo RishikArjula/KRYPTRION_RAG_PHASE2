@@ -20,6 +20,7 @@ python-dotenv
 torch
 faiss-cpu
 sentence-transformers
+google-genai
 pypdf
 python-docx
 
