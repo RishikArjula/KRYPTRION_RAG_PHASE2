@@ -6,6 +6,62 @@ BEGIN;
 -- dual-control approval, RLS policies, and function security.
 -- ============================================================
 
+-- 0. Private SECURITY DEFINER helper owned by rag_approval_owner so
+--    rag_submission_owner-owned functions can check whether a document version
+--    uses a given embedding_model without direct SELECT access on staging/chunks.
+
+CREATE OR REPLACE FUNCTION rag._document_version_uses_embedding_model(
+    p_document_id uuid,
+    p_document_version integer,
+    p_embedding_model text
+)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path TO 'pg_catalog', 'rag', 'extensions', 'public', 'pg_temp'
+AS $function$
+DECLARE
+    v_model text := NULLIF(btrim(p_embedding_model), '');
+BEGIN
+    IF p_document_id IS NULL OR p_document_version IS NULL OR v_model IS NULL THEN
+        RETURN false;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM rag.document_staging s
+        WHERE s.document_id = p_document_id
+          AND s.document_version = p_document_version
+          AND s.embedding_model = v_model
+    ) THEN
+        RETURN true;
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM rag.document_staging s2
+        WHERE s2.document_id = p_document_id
+          AND s2.document_version = p_document_version
+    )
+       AND EXISTS (
+        SELECT 1
+        FROM rag.document_chunks c
+        WHERE c.document_id = p_document_id
+          AND c.document_version = p_document_version
+          AND c.embedding_model = v_model
+    ) THEN
+        RETURN true;
+    END IF;
+
+    RETURN false;
+END;
+$function$;
+
+ALTER FUNCTION rag._document_version_uses_embedding_model(uuid, integer, text)
+    OWNER TO rag_approval_owner;
+
+
 -- 1. Update rag.check_duplicate_document() with optional p_embedding_model
 --    so cross-model re-ingestion (e.g. MiniLM -> gemini-embedding-2) is
 --    permitted while same-model duplicate uploads remain rejected.
@@ -51,28 +107,7 @@ BEGIN
           AND r.status <> 'rejected'
           AND (
               v_model IS NULL
-              OR EXISTS (
-                  SELECT 1
-                  FROM rag.document_staging s
-                  WHERE s.document_id = r.id
-                    AND s.document_version = r.document_version
-                    AND s.embedding_model = v_model
-              )
-              OR (
-                  NOT EXISTS (
-                      SELECT 1
-                      FROM rag.document_staging s2
-                      WHERE s2.document_id = r.id
-                        AND s2.document_version = r.document_version
-                  )
-                  AND EXISTS (
-                      SELECT 1
-                      FROM rag.document_chunks c
-                      WHERE c.document_id = r.id
-                        AND c.document_version = r.document_version
-                        AND c.embedding_model = v_model
-                  )
-              )
+              OR rag._document_version_uses_embedding_model(r.id, r.document_version, v_model)
           )
         ORDER BY r.document_version DESC
         LIMIT 1;
@@ -98,28 +133,7 @@ BEGIN
           AND r.status IN ('draft', 'pending', 'validated', 'approved', 'published')
           AND (
               v_model IS NULL
-              OR EXISTS (
-                  SELECT 1
-                  FROM rag.document_staging s
-                  WHERE s.document_id = r.id
-                    AND s.document_version = r.document_version
-                    AND s.embedding_model = v_model
-              )
-              OR (
-                  NOT EXISTS (
-                      SELECT 1
-                      FROM rag.document_staging s2
-                      WHERE s2.document_id = r.id
-                        AND s2.document_version = r.document_version
-                  )
-                  AND EXISTS (
-                      SELECT 1
-                      FROM rag.document_chunks c
-                      WHERE c.document_id = r.id
-                        AND c.document_version = r.document_version
-                        AND c.embedding_model = v_model
-                  )
-              )
+              OR rag._document_version_uses_embedding_model(r.id, r.document_version, v_model)
           )
         ORDER BY r.document_version DESC
         LIMIT 1;
@@ -303,30 +317,7 @@ BEGIN
         FROM rag.document_registry r
         WHERE r.file_sha256 = p_file_sha256
           AND r.status <> 'rejected'
-          AND (
-              EXISTS (
-                  SELECT 1
-                  FROM rag.document_staging s
-                  WHERE s.document_id = r.id
-                    AND s.document_version = r.document_version
-                    AND s.embedding_model = v_doc_embedding_model
-              )
-              OR (
-                  NOT EXISTS (
-                      SELECT 1
-                      FROM rag.document_staging s2
-                      WHERE s2.document_id = r.id
-                        AND s2.document_version = r.document_version
-                  )
-                  AND EXISTS (
-                      SELECT 1
-                      FROM rag.document_chunks c
-                      WHERE c.document_id = r.id
-                        AND c.document_version = r.document_version
-                        AND c.embedding_model = v_doc_embedding_model
-                  )
-              )
-          )
+          AND rag._document_version_uses_embedding_model(r.id, r.document_version, v_doc_embedding_model)
         LIMIT 1;
 
         IF FOUND THEN
@@ -341,30 +332,7 @@ BEGIN
     WHERE r.source = p_source
       AND r.content_hash = p_content_hash
       AND r.status IN ('draft', 'pending', 'validated', 'approved', 'published')
-      AND (
-          EXISTS (
-              SELECT 1
-              FROM rag.document_staging s
-              WHERE s.document_id = r.id
-                AND s.document_version = r.document_version
-                AND s.embedding_model = v_doc_embedding_model
-          )
-          OR (
-              NOT EXISTS (
-                  SELECT 1
-                  FROM rag.document_staging s2
-                  WHERE s2.document_id = r.id
-                    AND s2.document_version = r.document_version
-              )
-              AND EXISTS (
-                  SELECT 1
-                  FROM rag.document_chunks c
-                  WHERE c.document_id = r.id
-                    AND c.document_version = r.document_version
-                    AND c.embedding_model = v_doc_embedding_model
-              )
-          )
-      )
+      AND rag._document_version_uses_embedding_model(r.id, r.document_version, v_doc_embedding_model)
     LIMIT 1;
 
     IF FOUND THEN
@@ -764,8 +732,9 @@ ALTER FUNCTION rag.validate_release(uuid, uuid)
     OWNER TO rag_approval_owner;
 
 
--- 5. Preserve strict execute privileges on all replaced functions.
+-- 5. Preserve strict execute privileges on all replaced/added functions.
 
+REVOKE ALL ON FUNCTION rag._document_version_uses_embedding_model(uuid, integer, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION rag.check_duplicate_document(text, text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION rag.stage_document_draft(text, text, text, text[], text, text, uuid, jsonb, jsonb, uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION rag._validate_staged_document_internal(rag.document_registry, uuid, jsonb) FROM PUBLIC;
@@ -777,6 +746,7 @@ DECLARE
 BEGIN
     FOREACH v_role IN ARRAY ARRAY['anon', 'authenticated', 'service_role'] LOOP
         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+            EXECUTE format('REVOKE ALL ON FUNCTION rag._document_version_uses_embedding_model(uuid, integer, text) FROM %I', v_role);
             EXECUTE format('REVOKE ALL ON FUNCTION rag.check_duplicate_document(text, text, text, text) FROM %I', v_role);
             EXECUTE format('REVOKE ALL ON FUNCTION rag.stage_document_draft(text, text, text, text[], text, text, uuid, jsonb, jsonb, uuid) FROM %I', v_role);
             EXECUTE format('REVOKE ALL ON FUNCTION rag._validate_staged_document_internal(rag.document_registry, uuid, jsonb) FROM %I', v_role);
@@ -785,6 +755,8 @@ BEGIN
     END LOOP;
 END $$;
 
+GRANT EXECUTE ON FUNCTION rag._document_version_uses_embedding_model(uuid, integer, text)
+    TO rag_submission_owner;
 GRANT EXECUTE ON FUNCTION rag.check_duplicate_document(text, text, text, text)
     TO rag_ingest, rag_approval_executor;
 GRANT EXECUTE ON FUNCTION rag.stage_document_draft(text, text, text, text[], text, text, uuid, jsonb, jsonb, uuid)
