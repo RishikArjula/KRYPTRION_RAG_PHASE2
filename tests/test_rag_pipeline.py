@@ -2485,3 +2485,248 @@ def test_contextual_framing_preserves_api_key_and_shared_secret_anchors(monkeypa
     )
     assert res_missing_key["retrieved_chunks"] == 0
     assert calls_missing_key["llm"] == 0
+
+
+def _setup_backup_test_pipeline(monkeypatch, documents, role="super_admin"):
+    class FakeStore:
+        def __init__(self, conninfo):
+            self.conninfo = conninfo
+
+        def similarity_search(self, query, user_role, k=4):
+            return documents
+
+    monkeypatch.setattr(
+        type(rag_pipeline.settings),
+        "get_reader_connection",
+        lambda _self, _role: "postgresql://reader:pw@db.example.com:5432/postgres?sslmode=require",
+    )
+    monkeypatch.setattr(rag_pipeline, "SupabaseVectorStore", FakeStore)
+    monkeypatch.setattr(rag_pipeline.settings, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_LLM_BACKUP_ENABLED", True)
+    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_API_KEY", "fake-gemini-key-secret")
+    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_LLM_MODEL", "gemini-3.5-flash-lite")
+
+
+def test_groq_success_does_not_call_gemini_backup(monkeypatch):
+    doc = make_document(
+        0.20,
+        "shared",
+        "The CIA triad consists of Confidentiality, Integrity, and Availability.",
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=2,
+    )
+    _setup_backup_test_pipeline(monkeypatch, [doc])
+
+    backup_calls = {"count": 0}
+
+    class _PrimaryLLM:
+        def invoke(self, _messages):
+            return type("R", (), {"content": "Primary Groq answer."})()
+
+    class _BackupLLM:
+        def invoke(self, _messages):
+            backup_calls["count"] += 1
+            return type("R", (), {"content": "Backup Gemini answer."})()
+
+    monkeypatch.setattr(rag_pipeline, "get_llm", lambda: _PrimaryLLM())
+    monkeypatch.setattr(rag_pipeline, "get_backup_llm", lambda: _BackupLLM())
+
+    res = rag_pipeline.answer_question(
+        question="What are the three parts of the CIA triad?",
+        user_role="super_admin",
+        account_status="approved",
+    )
+    assert res["answer"] == "Primary Groq answer."
+    assert res["sources"] == [{"source": "Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf", "page": 2}]
+    assert res["retrieved_chunks"] == 1
+    assert backup_calls["count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("error_factory", "expected_stage"),
+    [
+        (lambda: type("RateLimitErr", (Exception,), {"status_code": 429})("rate limit"), "llm_invoke"),
+        (lambda: type("ServerErr", (Exception,), {"status_code": 503})("unavailable"), "llm_invoke"),
+        (lambda: type("AuthErr", (Exception,), {"status_code": 401})("bad groq key"), "llm_invoke"),
+        (lambda: TimeoutError("request timed out"), "llm_invoke"),
+    ],
+)
+def test_groq_eligible_failures_trigger_gemini_backup(monkeypatch, caplog, error_factory, expected_stage):
+    doc = make_document(
+        0.20,
+        "shared",
+        "The CIA triad consists of Confidentiality, Integrity, and Availability.",
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=2,
+    )
+    _setup_backup_test_pipeline(monkeypatch, [doc])
+
+    class _FailingPrimary:
+        def invoke(self, _messages):
+            raise error_factory()
+
+    captured_messages = []
+
+    class _WorkingBackup:
+        def invoke(self, messages):
+            captured_messages.extend(messages)
+            return type("R", (), {"content": "Gemini backup answer."})()
+
+    monkeypatch.setattr(rag_pipeline, "get_llm", lambda: _FailingPrimary())
+    monkeypatch.setattr(rag_pipeline, "get_backup_llm", lambda: _WorkingBackup())
+
+    with caplog.at_level("INFO"):
+        res = rag_pipeline.answer_question(
+            question="What are the three parts of the CIA triad?",
+            user_role="super_admin",
+            account_status="approved",
+        )
+
+    assert res["answer"] == "Gemini backup answer."
+    assert res["sources"] == [{"source": "Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf", "page": 2}]
+    assert res["retrieved_chunks"] == 1
+    assert len(captured_messages) == 2
+    assert f"stage={expected_stage}" in caplog.text
+    assert "provider=gemini" in caplog.text
+    assert "fake-gemini-key-secret" not in caplog.text
+
+
+def test_groq_missing_key_init_failure_triggers_gemini_backup(monkeypatch):
+    doc = make_document(
+        0.20,
+        "shared",
+        "The CIA triad consists of Confidentiality, Integrity, and Availability.",
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=2,
+    )
+    _setup_backup_test_pipeline(monkeypatch, [doc])
+    monkeypatch.setattr(rag_pipeline.settings, "GROQ_API_KEY", "")
+
+    class _WorkingBackup:
+        def invoke(self, _messages):
+            return type("R", (), {"content": "Gemini backup after missing Groq key."})()
+
+    monkeypatch.setattr(rag_pipeline, "get_backup_llm", lambda: _WorkingBackup())
+
+    res = rag_pipeline.answer_question(
+        question="What are the three parts of the CIA triad?",
+        user_role="super_admin",
+        account_status="approved",
+    )
+    assert res["answer"] == "Gemini backup after missing Groq key."
+    assert res["retrieved_chunks"] == 1
+
+
+def test_programming_error_does_not_trigger_gemini_backup(monkeypatch):
+    doc = make_document(
+        0.20,
+        "shared",
+        "The CIA triad consists of Confidentiality, Integrity, and Availability.",
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=2,
+    )
+    _setup_backup_test_pipeline(monkeypatch, [doc])
+
+    backup_calls = {"count": 0}
+
+    class _BuggyPrimary:
+        def invoke(self, _messages):
+            raise TypeError("internal bug")
+
+    class _BackupLLM:
+        def invoke(self, _messages):
+            backup_calls["count"] += 1
+            return type("R", (), {"content": "Should not run."})()
+
+    monkeypatch.setattr(rag_pipeline, "get_llm", lambda: _BuggyPrimary())
+    monkeypatch.setattr(rag_pipeline, "get_backup_llm", lambda: _BackupLLM())
+
+    with pytest.raises(rag_pipeline.PipelineStageError):
+        rag_pipeline.answer_question(
+            question="What are the three parts of the CIA triad?",
+            user_role="super_admin",
+            account_status="approved",
+        )
+    assert backup_calls["count"] == 0
+
+
+def test_both_primary_and_backup_fail_raises_sanitized_error(monkeypatch, caplog):
+    doc = make_document(
+        0.20,
+        "shared",
+        "The CIA triad consists of Confidentiality, Integrity, and Availability.",
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=2,
+    )
+    _setup_backup_test_pipeline(monkeypatch, [doc])
+
+    class _FailingPrimary:
+        def invoke(self, _messages):
+            err = RuntimeError("GROQ_SECRET_SHOULD_NOT_LOG")
+            err.status_code = 503
+            raise err
+
+    class _FailingBackup:
+        def invoke(self, _messages):
+            err = RuntimeError("GEMINI_SECRET_SHOULD_NOT_LOG")
+            err.status_code = 503
+            raise err
+
+    monkeypatch.setattr(rag_pipeline, "get_llm", lambda: _FailingPrimary())
+    monkeypatch.setattr(rag_pipeline, "get_backup_llm", lambda: _FailingBackup())
+
+    with caplog.at_level("ERROR"):
+        with pytest.raises(rag_pipeline.PipelineStageError) as exc_info:
+            rag_pipeline.answer_question(
+                question="What are the three parts of the CIA triad?",
+                user_role="super_admin",
+                account_status="approved",
+            )
+
+    assert exc_info.value.stage == "llm_backup_invoke"
+    assert "GROQ_SECRET_SHOULD_NOT_LOG" not in caplog.text
+    assert "GEMINI_SECRET_SHOULD_NOT_LOG" not in caplog.text
+    assert "fake-gemini-key-secret" not in caplog.text
+
+
+def test_gemini_backup_llm_sdk_interface(monkeypatch):
+    from google import genai
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    captured = {}
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            captured["model"] = model
+            captured["contents"] = contents
+            captured["system_instruction"] = config.system_instruction
+            captured["temperature"] = config.temperature
+            return type("Resp", (), {"text": "Generated via Gemini SDK."})()
+
+    class _FakeClient:
+        def __init__(self, *, api_key, http_options):
+            captured["api_key"] = api_key
+            captured["timeout"] = http_options.timeout
+            self.models = _FakeModels()
+
+    from src.config import Settings
+
+    fresh = Settings(_env_file=None)
+    assert fresh.GEMINI_LLM_MODEL == "gemini-3.5-flash-lite"
+
+    monkeypatch.setattr(genai, "Client", _FakeClient)
+    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_API_KEY", "test-gemini-key-123")
+    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_LLM_MODEL", fresh.GEMINI_LLM_MODEL)
+    monkeypatch.setattr(rag_pipeline.settings, "LLM_TEMPERATURE", 0.0)
+
+    backup = rag_pipeline.get_backup_llm()
+    out = backup.invoke([
+        SystemMessage(content="System rules here."),
+        HumanMessage(content="User question here."),
+    ])
+    assert out.content == "Generated via Gemini SDK."
+    assert captured["model"] == "gemini-3.5-flash-lite"
+    assert captured["system_instruction"] == "System rules here."
+    assert captured["contents"] == "User question here."
+    assert captured["temperature"] == 0.0
+    assert captured["api_key"] == "test-gemini-key-123"
