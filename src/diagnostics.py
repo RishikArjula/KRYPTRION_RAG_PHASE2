@@ -86,3 +86,24 @@ def format_safe_error_fields(
     if ctx["sqlstate"] is not None:
         parts.append(f"sqlstate={ctx['sqlstate']}")
     return " ".join(parts)
+
+
+def format_safe_llm_event(
+    *,
+    provider: str,
+    model: str,
+    mode: str,
+    status: str,
+    error: BaseException | None = None,
+    default_stage: str = "llm_invoke",
+) -> str:
+    """Format sanitized LLM execution metadata without secrets, prompts, or content."""
+    parts = [
+        f"provider={provider}",
+        f"model={model}",
+        f"mode={mode}",
+        f"status={status}",
+    ]
+    if error is not None:
+        parts.append(format_safe_error_fields(error, default_stage=default_stage))
+    return " ".join(parts)

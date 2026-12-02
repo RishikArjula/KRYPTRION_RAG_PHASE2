@@ -2730,3 +2730,123 @@ def test_gemini_backup_llm_sdk_interface(monkeypatch):
     assert captured["contents"] == "User question here."
     assert captured["temperature"] == 0.0
     assert captured["api_key"] == "test-gemini-key-123"
+
+
+def test_llm_diagnostic_logging_groq_primary_success_sanitized(monkeypatch, caplog):
+    doc = make_document(
+        0.20,
+        "shared",
+        "SECRET_DOC_BODY CIA Triad covers Confidentiality, Integrity, and Availability.",
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=2,
+    )
+    _setup_backup_test_pipeline(monkeypatch, [doc])
+    monkeypatch.setattr(rag_pipeline.settings, "GROQ_API_KEY", "GROQ_SECRET_TOKEN_XYZ")
+    monkeypatch.setattr(rag_pipeline.settings, "GROQ_MODEL", "openai/gpt-oss-120b")
+
+    class _PrimaryLLM:
+        def invoke(self, _messages):
+            return type("R", (), {"content": "Primary Groq answer."})()
+
+    monkeypatch.setattr(rag_pipeline, "get_llm", lambda: _PrimaryLLM())
+
+    with caplog.at_level("INFO"):
+        res = rag_pipeline.answer_question(
+            question="What is the CIA triad?",
+            user_role="super_admin",
+            account_status="approved",
+        )
+
+    assert res["answer"] == "Primary Groq answer."
+    assert "provider=groq" in caplog.text
+    assert "model=openai/gpt-oss-120b" in caplog.text
+    assert "mode=primary" in caplog.text
+    assert "status=success" in caplog.text
+    assert "GROQ_SECRET_TOKEN_XYZ" not in caplog.text
+    assert "SECRET_DOC_BODY" not in caplog.text
+    assert "CIA triad" not in caplog.text
+
+
+def test_llm_diagnostic_logging_gemini_fallback_success_sanitized(monkeypatch, caplog):
+    doc = make_document(
+        0.20,
+        "shared",
+        "SECRET_DOC_BODY CIA Triad covers Confidentiality, Integrity, and Availability.",
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=2,
+    )
+    _setup_backup_test_pipeline(monkeypatch, [doc])
+    monkeypatch.setattr(rag_pipeline.settings, "GROQ_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_LLM_MODEL", "gemini-3.5-flash-lite")
+
+    class _FailingPrimary:
+        def invoke(self, _messages):
+            err = RuntimeError("GROQ_RAW_SECRET_MESSAGE_123")
+            err.status_code = 429
+            raise err
+
+    class _WorkingBackup:
+        def invoke(self, _messages):
+            return type("R", (), {"content": "Backup Gemini answer."})()
+
+    monkeypatch.setattr(rag_pipeline, "get_llm", lambda: _FailingPrimary())
+    monkeypatch.setattr(rag_pipeline, "get_backup_llm", lambda: _WorkingBackup())
+
+    with caplog.at_level("INFO"):
+        res = rag_pipeline.answer_question(
+            question="What is the CIA triad?",
+            user_role="super_admin",
+            account_status="approved",
+        )
+
+    assert res["answer"] == "Backup Gemini answer."
+    assert "provider=groq model=openai/gpt-oss-120b mode=primary status=failure" in caplog.text
+    assert "provider=gemini model=gemini-3.5-flash-lite mode=fallback status=success" in caplog.text
+    assert "GROQ_RAW_SECRET_MESSAGE_123" not in caplog.text
+    assert "fake-gemini-key-secret" not in caplog.text
+    assert "SECRET_DOC_BODY" not in caplog.text
+    assert "CIA triad" not in caplog.text
+
+
+def test_llm_diagnostic_logging_both_providers_fail_sanitized(monkeypatch, caplog):
+    doc = make_document(
+        0.20,
+        "shared",
+        "SECRET_DOC_BODY CIA Triad covers Confidentiality, Integrity, and Availability.",
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=2,
+    )
+    _setup_backup_test_pipeline(monkeypatch, [doc])
+    monkeypatch.setattr(rag_pipeline.settings, "GROQ_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_LLM_MODEL", "gemini-3.5-flash-lite")
+
+    class _FailingPrimary:
+        def invoke(self, _messages):
+            err = RuntimeError("GROQ_RAW_SECRET_999")
+            err.status_code = 503
+            raise err
+
+    class _FailingBackup:
+        def invoke(self, _messages):
+            err = RuntimeError("GEMINI_RAW_SECRET_999")
+            err.status_code = 503
+            raise err
+
+    monkeypatch.setattr(rag_pipeline, "get_llm", lambda: _FailingPrimary())
+    monkeypatch.setattr(rag_pipeline, "get_backup_llm", lambda: _FailingBackup())
+
+    with caplog.at_level("ERROR"):
+        with pytest.raises(rag_pipeline.PipelineStageError):
+            rag_pipeline.answer_question(
+                question="What is the CIA triad?",
+                user_role="super_admin",
+                account_status="approved",
+            )
+
+    assert "provider=gemini model=gemini-3.5-flash-lite mode=fallback status=failure" in caplog.text
+    assert "stage=llm_backup_invoke" in caplog.text
+    assert "GROQ_RAW_SECRET_999" not in caplog.text
+    assert "GEMINI_RAW_SECRET_999" not in caplog.text
+    assert "fake-gemini-key-secret" not in caplog.text
+    assert "SECRET_DOC_BODY" not in caplog.text
+    assert "CIA triad" not in caplog.text
