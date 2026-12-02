@@ -2356,3 +2356,132 @@ def test_pronoun_anchor_acronym_lexical_and_phase_comparison_unit_helpers():
         user_role="it_operations",
     )
     assert "it operations" in cap_terms
+
+
+@pytest.mark.parametrize(
+    "role",
+    ["soc_analyst", "security_engineer", "it_operations", "super_admin"],
+)
+def test_shared_cybersecurity_overview_and_cia_queries_all_roles(monkeypatch, role):
+    shared_overview = make_document(
+        0.17,
+        "shared",
+        (
+            "Cybersecurity concepts and practices protect systems against threats. "
+            "Main practices include least privilege, defense in depth, and continuous monitoring."
+        ),
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=1,
+    )
+    cia_doc = make_document(
+        0.20,
+        "shared",
+        (
+            "The three components of the CIA Triad are:\n"
+            "- Confidentiality limits access to authorized people and systems.\n"
+            "- Integrity maintains accurate data and authorized changes.\n"
+            "- Availability ensures reliable access when needed."
+        ),
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=2,
+    )
+
+    for question, docs in (
+        (
+            "What are the main cybersecurity concepts and practices covered in the shared knowledge base?",
+            [shared_overview],
+        ),
+        (
+            "Explain the key cybersecurity principles covered in the shared reference documents.",
+            [shared_overview],
+        ),
+        (
+            "What are the three components of the CIA Triad, and what does each component mean?",
+            [cia_doc],
+        ),
+        (
+            "What are the main security objectives of confidentiality, integrity, and availability, and how are they maintained?",
+            [cia_doc],
+        ),
+    ):
+        res, calls = run_with_documents(
+            monkeypatch,
+            docs,
+            question=question,
+            role=role,
+        )
+        assert res["retrieved_chunks"] == 1, (role, question)
+        assert calls["llm"] == 1
+
+    # Unsupported Kubernetes query still abstains safely.
+    res_k8s, calls_k8s = run_with_documents(
+        monkeypatch,
+        [shared_overview, cia_doc],
+        question="What is the default Kubernetes ingress timeout in production?",
+        role=role,
+    )
+    assert res_k8s["retrieved_chunks"] == 0, role
+    assert calls_k8s["llm"] == 0
+
+
+def test_contextual_framing_preserves_api_key_and_shared_secret_anchors(monkeypatch):
+    reqs_principles = rag_pipeline._extract_question_requirements(
+        "Explain the key cybersecurity principles covered in the shared reference documents."
+    )
+    assert reqs_principles.anchors == ["cybersecurity"]
+
+    reqs_api_key = rag_pipeline._extract_question_requirements("What is an API key?")
+    assert reqs_api_key.anchors == ["api", "key"]
+
+    reqs_shared_secret = rag_pipeline._extract_question_requirements("What is a shared secret?")
+    assert reqs_shared_secret.anchors == ["shar", "secret"]
+
+    api_key_doc = make_document(
+        0.22,
+        "shared",
+        "An API key is a credential token used to authenticate application requests.",
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=4,
+    )
+    shared_secret_doc = make_document(
+        0.23,
+        "shared",
+        "A shared secret is a cryptographic key known only to communicating parties.",
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=4,
+    )
+    unrelated_api_doc = make_document(
+        0.24,
+        "shared",
+        "REST API endpoints enforce HTTPS transport encryption.",
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=4,
+    )
+
+    res_key, calls_key = run_with_documents(
+        monkeypatch,
+        [api_key_doc],
+        question="What is an API key?",
+        role="super_admin",
+    )
+    assert res_key["retrieved_chunks"] == 1
+    assert calls_key["llm"] == 1
+
+    res_secret, calls_secret = run_with_documents(
+        monkeypatch,
+        [shared_secret_doc],
+        question="What is a shared secret?",
+        role="super_admin",
+    )
+    assert res_secret["retrieved_chunks"] == 1
+    assert calls_secret["llm"] == 1
+
+    # Without "key" in the chunk, "What is an API key?" must abstain (key was NOT stripped).
+    res_missing_key, calls_missing_key = run_with_documents(
+        monkeypatch,
+        [unrelated_api_doc],
+        question="What is an API key?",
+        role="super_admin",
+    )
+    assert res_missing_key["retrieved_chunks"] == 0
+    assert calls_missing_key["llm"] == 0
