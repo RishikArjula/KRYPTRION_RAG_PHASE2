@@ -2504,7 +2504,7 @@ def _setup_backup_test_pipeline(monkeypatch, documents, role="super_admin"):
     monkeypatch.setattr(rag_pipeline.settings, "LLM_PROVIDER", "groq")
     monkeypatch.setattr(rag_pipeline.settings, "GEMINI_LLM_BACKUP_ENABLED", True)
     monkeypatch.setattr(rag_pipeline.settings, "GEMINI_API_KEY", "fake-gemini-key-secret")
-    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_LLM_MODEL", "gemini-2.5-flash")
+    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_LLM_MODEL", "gemini-3.5-flash-lite")
 
 
 def test_groq_success_does_not_call_gemini_backup(monkeypatch):
@@ -2709,9 +2709,14 @@ def test_gemini_backup_llm_sdk_interface(monkeypatch):
             captured["timeout"] = http_options.timeout
             self.models = _FakeModels()
 
+    from src.config import Settings
+
+    fresh = Settings(_env_file=None)
+    assert fresh.GEMINI_LLM_MODEL == "gemini-3.5-flash-lite"
+
     monkeypatch.setattr(genai, "Client", _FakeClient)
     monkeypatch.setattr(rag_pipeline.settings, "GEMINI_API_KEY", "test-gemini-key-123")
-    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_LLM_MODEL", "gemini-2.5-flash")
+    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_LLM_MODEL", fresh.GEMINI_LLM_MODEL)
     monkeypatch.setattr(rag_pipeline.settings, "LLM_TEMPERATURE", 0.0)
 
     backup = rag_pipeline.get_backup_llm()
@@ -2720,7 +2725,7 @@ def test_gemini_backup_llm_sdk_interface(monkeypatch):
         HumanMessage(content="User question here."),
     ])
     assert out.content == "Generated via Gemini SDK."
-    assert captured["model"] == "gemini-2.5-flash"
+    assert captured["model"] == "gemini-3.5-flash-lite"
     assert captured["system_instruction"] == "System rules here."
     assert captured["contents"] == "User question here."
     assert captured["temperature"] == 0.0

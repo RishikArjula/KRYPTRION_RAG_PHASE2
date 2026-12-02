@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     LLM_PROVIDER: str = "groq"
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "openai/gpt-oss-120b"
-    GEMINI_LLM_MODEL: str = "gemini-2.5-flash"
+    GEMINI_LLM_MODEL: str = "gemini-3.5-flash-lite"
     GEMINI_LLM_BACKUP_ENABLED: bool = True
     XAI_API_KEY: str = ""
     XAI_MODEL: str = "grok-3"
