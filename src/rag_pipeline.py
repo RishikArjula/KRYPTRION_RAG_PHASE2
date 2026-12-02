@@ -1,6 +1,7 @@
 
 """Role-based RAG pipeline for KRYPTRION."""
 
+import inspect
 import logging
 import math
 import re
@@ -13,6 +14,7 @@ from langchain_openai import ChatOpenAI
 from src.access_control import (
     authorize_user,
     filter_authorized_documents,
+    normalize_role,
 )
 from src.config import settings
 from src.diagnostics import (
@@ -31,14 +33,15 @@ _STOPWORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "be", "been", "being", "between",
     "but", "by", "can", "could", "did", "do", "does", "done", "each",
     "either", "etc", "for", "from", "get", "give", "given", "had", "has",
-    "have", "having", "how", "if", "in", "into", "is", "it", "its", "just",
-    "may", "might", "more", "most", "must", "no", "not", "of", "on", "one",
-    "only", "or", "other", "our", "out", "over", "own", "same", "should",
-    "so", "some", "such", "than", "that", "the", "their", "them", "then",
-    "there", "these", "they", "this", "those", "through", "to", "too",
-    "under", "until", "up", "use", "used", "using", "very", "was", "were",
-    "what", "when", "where", "whether", "which", "while", "who", "whom",
-    "why", "will", "with", "within", "without", "would",
+    "have", "having", "how", "i", "if", "in", "into", "is",
+    "it", "its", "just", "may", "me", "might", "mine", "more", "most",
+    "must", "my", "no", "not", "of", "on", "one", "only", "or", "other",
+    "our", "ours", "out", "over", "own", "same", "should", "so", "some",
+    "such", "than", "that", "the", "their", "them", "then", "there", "these",
+    "they", "this", "those", "through", "to", "too", "under", "until", "up",
+    "us", "use", "used", "using", "very", "was", "we", "were", "what",
+    "when", "where", "whether", "which", "while", "who", "whom", "why",
+    "will", "with", "within", "without", "would", "you", "your", "yours",
 })
 
 _FRAMING_TERMS = frozenset({
@@ -140,6 +143,15 @@ _CONCEPT_EXPANSIONS = {
     "soc": {"security operations center"},
     "rag": {"retrieval augmented generation"},
     "siem": {"security information and event management"},
+    "rbac": {
+        "role based access control",
+        "role-based access control",
+        "access control",
+    },
+    "rls": {
+        "row level security",
+        "row-level security",
+    },
     "login": {"signin", "sign in", "authentication"},
     "workflow": {"triage", "process", "procedure", "step"},
     "strategy": {"guidelin", "guideline"},
@@ -229,7 +241,7 @@ _CONTRAST_SPLIT_RE = re.compile(
     r"\b(?:while|whereas|unlike|versus|vs\.?|but|in\s+contrast(?:\s+to)?|rather\s+than|on\s+the\s+other\s+hand|however)\b"
 )
 _EXPLANATORY_CUE_RE = re.compile(
-    r"(?:\b(?:is|are|was|were|means?|refers?\s+to|provides?|defines?|communicates?|measures?|scores?|identifies?|names?|protects?|limits?|collects?|calculates?|evaluates?|focuses?|describes?|explains?|determines?|represents?|serves?|assigns?|allows?|enables?|restricts?|prevents?|used\s+(?:to|for)|framework|system|identifier|scoring|metric|process|practice|mechanism)\b|:|\s-\s)"
+    r"(?:\b(?:is|are|was|were|means?|refers?\s+to|provides?|defines?|communicates?|measures?|scores?|identifies?|names?|protects?|limits?|collects?|calculates?|evaluates?|focuses?|describes?|explains?|determines?|represents?|serves?|assigns?|allows?|enables?|restricts?|prevents?|adds?|introduces?|supports?|implements?|used\s+(?:to|for)|framework|system|identifier|scoring|metric|process|practice|mechanism)\b|:|\s-\s)"
 )
 _COMPARISON_PATTERNS = (
     re.compile(r"\bdifferences?\s+between\s+(.+?)\s+and\s+([^?.!]+)"),
@@ -517,9 +529,16 @@ def _extract_clause_polarities(
     return tuple(clauses)
 
 
+def _normalize_phase_comparison_tokens(text: str) -> str:
+    """Preserve Phase I vs Phase II as distinct comparison tokens."""
+    normalized = re.sub(r"\bphase\s+(?:i|1)\b", "phase_1", text)
+    normalized = re.sub(r"\bphase\s+(?:ii|2)\b", "phase_2", normalized)
+    return normalized
+
+
 def _normalize_comparison_side(raw_span: str) -> frozenset[str]:
     """Extract core identifying stems for one compared concept, tolerating trailing modifiers."""
-    stems = _content_stems(raw_span)
+    stems = _content_stems(_normalize_phase_comparison_tokens(raw_span))
     if not stems:
         return frozenset()
     concept_keys = {stem for stem in stems if stem in _CONCEPT_EXPANSIONS}
@@ -590,7 +609,10 @@ _EVIDENCE_LABEL_BOILERPLATE_RE = re.compile(
 )
 
 
-def _extract_question_requirements(question: str) -> _QuestionRequirements:
+def _extract_question_requirements(
+    question: str,
+    user_role: str | None = None,
+) -> _QuestionRequirements:
     """Extract normalized stems, anchors, structural, comparison, count, and polarity cues."""
     active_question = re.split(
         r"\bprevious\s+answer\s*:",
@@ -651,6 +673,20 @@ def _extract_question_requirements(question: str) -> _QuestionRequirements:
             ):
                 anchors.append(stemmed)
 
+    if (
+        not anchors
+        and user_role is not None
+        and _OPEN_CAPABILITY_PREFIX_RE.match(single_line)
+        and re.search(r"\b(?:can|may)\b", single_line)
+    ):
+        resolved_role = normalize_role(user_role)
+        if resolved_role is not None:
+            anchors = [
+                _stem_token(part)
+                for part in resolved_role.split("_")
+                if len(part) > 1
+            ]
+
     is_open_capability_query = bool(
         _OPEN_CAPABILITY_PREFIX_RE.match(single_line)
         and (
@@ -703,12 +739,14 @@ def _expand_coordinated_subclauses(
             expanded.append(stripped)
             continue
         part_a, part_b = and_parts[0].strip(), and_parts[1].strip()
-        _, _, _, set_a = _normalize_evidence_text(part_a)
-        _, _, _, set_b = _normalize_evidence_text(part_b)
-        a_left = _clause_matches_any_side(left_stems, part_a, set_a)
-        a_right = _clause_matches_any_side(right_stems, part_a, set_a)
-        b_left = _clause_matches_any_side(left_stems, part_b, set_b)
-        b_right = _clause_matches_any_side(right_stems, part_b, set_b)
+        phase_a = _normalize_phase_comparison_tokens(part_a)
+        phase_b = _normalize_phase_comparison_tokens(part_b)
+        _, _, _, set_a = _normalize_evidence_text(phase_a)
+        _, _, _, set_b = _normalize_evidence_text(phase_b)
+        a_left = _clause_matches_any_side(left_stems, phase_a, set_a)
+        a_right = _clause_matches_any_side(right_stems, phase_a, set_a)
+        b_left = _clause_matches_any_side(left_stems, phase_b, set_b)
+        b_right = _clause_matches_any_side(right_stems, phase_b, set_b)
         if ((a_left and not a_right and b_right and not b_left) or (
             a_right and not a_left and b_left and not b_right
         )) and _EXPLANATORY_CUE_RE.search(part_a) and _EXPLANATORY_CUE_RE.search(part_b):
@@ -741,9 +779,10 @@ def _collect_comparison_predicates(
                 sub = subclause.strip()
                 if not sub:
                     continue
-                _, raw_toks, stemmed_toks, sub_stem_set = _normalize_evidence_text(sub)
-                has_left = _clause_matches_any_side(left_stems, sub, sub_stem_set)
-                has_right = _clause_matches_any_side(right_stems, sub, sub_stem_set)
+                phase_sub = _normalize_phase_comparison_tokens(sub)
+                _, raw_toks, stemmed_toks, sub_stem_set = _normalize_evidence_text(phase_sub)
+                has_left = _clause_matches_any_side(left_stems, phase_sub, sub_stem_set)
+                has_right = _clause_matches_any_side(right_stems, phase_sub, sub_stem_set)
                 if (has_left and has_right) or (not has_left and not has_right):
                     continue
 
@@ -1588,7 +1627,7 @@ def _chunks_contradict(
     return False
 
 
-def _select_sufficient_evidence(question, documents):
+def _select_sufficient_evidence(question, documents, user_role: str | None = None):
     """Select authorized chunks whose content substantively supports the question.
 
     Cosine distance remains a bounded retrieval and ranking signal, separate
@@ -1606,7 +1645,7 @@ def _select_sufficient_evidence(question, documents):
     if not math.isfinite(max_distance) or max_distance < 0.0:
         return []
 
-    requirements = _extract_question_requirements(question)
+    requirements = _extract_question_requirements(question, user_role=user_role)
     anchors = requirements.anchors
     if not anchors:
         return []
@@ -1795,7 +1834,10 @@ def _select_sufficient_evidence(question, documents):
     return selected[:max_context_chunks]
 
 
-def _extract_lexical_rescue_terms(question: str) -> list[str]:
+def _extract_lexical_rescue_terms(
+    question: str,
+    user_role: str | None = None,
+) -> list[str]:
     """Extract sanitized lexical rescue phrases/anchors for authorized fallback search."""
     cleaned, raw_tokens, stemmed_tokens, _ = _normalize_evidence_text(question)
     single_line = _collapse_whitespace(cleaned)
@@ -1817,9 +1859,27 @@ def _extract_lexical_rescue_terms(question: str) -> list[str]:
             continue
         if raw_token not in terms:
             terms.append(raw_token)
+        for expansion_key in (raw_token, stemmed):
+            for expanded in sorted(_CONCEPT_EXPANSIONS.get(expansion_key, ())):
+                if expanded not in terms:
+                    terms.append(expanded)
+                if len(terms) >= 6:
+                    break
+            if len(terms) >= 6:
+                break
         if len(terms) >= 6:
             break
-    return terms
+
+    if (
+        not terms
+        and user_role is not None
+        and _OPEN_CAPABILITY_PREFIX_RE.match(single_line)
+        and re.search(r"\b(?:can|may)\b", single_line)
+    ):
+        resolved_role = normalize_role(user_role)
+        if resolved_role is not None:
+            terms.append(resolved_role.replace("_", " "))
+    return terms[:6]
 
 
 def get_llm():
@@ -1924,10 +1984,17 @@ def answer_question(
         # Defense in depth: only scored, sufficiently relevant evidence may
         # reach prompt construction, even if a custom store returns extras.
         documents = _filter_relevant_documents(documents)
-        documents = _select_sufficient_evidence(question, documents)
+        supports_role_arg = (
+            "user_role" in inspect.signature(_select_sufficient_evidence).parameters
+        )
+        documents = (
+            _select_sufficient_evidence(question, documents, user_role=role)
+            if supports_role_arg
+            else _select_sufficient_evidence(question, documents)
+        )
 
         if not documents and hasattr(vector_store, "lexical_search"):
-            rescue_terms = _extract_lexical_rescue_terms(question)
+            rescue_terms = _extract_lexical_rescue_terms(question, user_role=role)
             if rescue_terms:
                 rescue_documents = vector_store.lexical_search(
                     query=question.strip(),
@@ -1940,7 +2007,15 @@ def answer_question(
                     role,
                 )
                 rescue_documents = _filter_relevant_documents(rescue_documents)
-                documents = _select_sufficient_evidence(question, rescue_documents)
+                documents = (
+                    _select_sufficient_evidence(
+                        question,
+                        rescue_documents,
+                        user_role=role,
+                    )
+                    if supports_role_arg
+                    else _select_sufficient_evidence(question, rescue_documents)
+                )
 
         if not documents:
             return {
