@@ -1,3 +1,4 @@
+import pytest
 from langchain_core.documents import Document
 
 import src.rag_pipeline as rag_pipeline
@@ -1871,3 +1872,307 @@ def test_get_llm_uses_gpt_oss_120b_default_model(monkeypatch):
     rag_pipeline.get_llm()
     assert captured["model"] == "openai/gpt-oss-120b"
     assert captured["temperature"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("role", "question", "docs", "expected_scope"),
+    [
+        (
+            "soc_analyst",
+            "What four questions does the SOC Analyst role-specific guidance require when analyzing a security alert?",
+            [
+                make_document(
+                    0.20,
+                    "soc_analyst",
+                    "2.1 SOC Responsibilities: A SOC Analyst triages alerts and correlates MITRE ATT&CK.",
+                    source="KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#soc_analyst",
+                    page=8,
+                ),
+                make_document(
+                    0.22,
+                    "soc_analyst",
+                    (
+                        "2.3 Security Alert Analysis: SOC Analyst guidance asks in order: "
+                        "What fired and why? What does the evidence show? "
+                        "Is the activity expected? What is the likely adversary objective?"
+                    ),
+                    source="KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#soc_analyst",
+                    page=9,
+                ),
+            ],
+            "role",
+        ),
+        (
+            "security_engineer",
+            "What are the key responsibilities and architectural duties of a Security Engineer?",
+            [
+                make_document(
+                    0.21,
+                    "security_engineer",
+                    "Section 3 Security Engineer Knowledge: Key responsibilities include designing detection architecture and maintaining security controls.",
+                    source="KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#security_engineer",
+                    page=15,
+                ),
+            ],
+            "role",
+        ),
+        (
+            "it_operations",
+            "What can IT Operations access and do?",
+            [
+                make_document(
+                    0.22,
+                    "it_operations",
+                    (
+                        "Section 4 IT Operations Knowledge: IT Operations has access to incident tasks and executes authorized containment tasks. "
+                        "The role has no permission to triage or escalate alerts or read private analyst notes."
+                    ),
+                    source="KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#it_operations",
+                    page=21,
+                ),
+            ],
+            "role",
+        ),
+        (
+            "super_admin",
+            "What can a Super Admin access and do?",
+            [
+                make_document(
+                    0.18,
+                    "super_admin",
+                    (
+                        "Section 5 Super Admin Knowledge: Super Admin holds platform:health_read and audit read permissions. "
+                        "Super Admin has no automatic SELECT access to the three role-specific knowledge tables."
+                    ),
+                    source="KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#super_admin",
+                    page=30,
+                ),
+                make_document(
+                    0.28,
+                    "super_admin",
+                    (
+                        "KRYPTRION keeps audit entries in two categories: platform and operational. "
+                        "The Super Admin role can read platform audit entries without needing operational detail."
+                    ),
+                    source="KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#super_admin",
+                    page=28,
+                ),
+            ],
+            "role",
+        ),
+    ],
+)
+def test_all_four_roles_retrieve_verbatim_paraphrased_and_boundary_evidence(
+    monkeypatch, role, question, docs, expected_scope
+):
+    for doc in docs:
+        if doc.metadata["access_scope"] == "role":
+            doc.metadata["section"] = role
+
+    result, calls = run_with_documents(
+        monkeypatch,
+        docs,
+        question=question,
+        role=role,
+    )
+    assert result["retrieved_chunks"] >= 1
+    assert calls["llm"] == 1
+    assert all(doc.metadata["access_scope"] == expected_scope for doc in docs)
+
+
+def test_super_admin_phase2_evidence_label_boilerplate_and_shared_retrieval(monkeypatch):
+    phase2_doc = make_document(
+        0.27,
+        "super_admin",
+        (
+            "Section 5 Super Admin Knowledge. Intended audience: Super Admin only.\n"
+            "Evidence labels: [GENERAL] general practice; [KRYPTRION-DOCUMENTED] Phase I application "
+            "behavior established by inspected source code and SQL; [KRYPTRION-UNSPECIFIED] not established; "
+            "[PHASE II PROPOSED] future design.\n"
+            "Phase II architecture introduces role-scoped pgvector retrieval."
+        ),
+        source="KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#super_admin",
+        page=26,
+    )
+    phase2_doc.metadata["section"] = "super_admin"
+
+    res_p2, calls_p2 = run_with_documents(
+        monkeypatch,
+        [phase2_doc],
+        question="What is the KRYPTRION Phase II architecture?",
+        role="super_admin",
+    )
+    assert res_p2["retrieved_chunks"] == 1
+    assert calls_p2["llm"] == 1
+
+    # Shared knowledge remains accessible to every role.
+    shared_doc = make_document(
+        0.24,
+        "shared",
+        "The CIA triad consists of Confidentiality, Integrity, and Availability.",
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=2,
+    )
+    for role in ("soc_analyst", "security_engineer", "it_operations", "super_admin"):
+        res_shared, calls_shared = run_with_documents(
+            monkeypatch,
+            [shared_doc],
+            question="What are the three parts of the CIA triad?",
+            role=role,
+        )
+        assert res_shared["retrieved_chunks"] == 1, role
+        assert calls_shared["llm"] == 1
+
+
+@pytest.mark.parametrize("role", ["soc_analyst", "security_engineer", "it_operations", "super_admin"])
+def test_all_four_roles_context_budget_caps_llm_chunks(monkeypatch, role):
+    many_docs = [
+        make_document(
+            0.15 + idx * 0.02,
+            role,
+            f"Section guidance for {role.replace('_', ' ')} item {idx}: authorized security control details {idx}.",
+            source=f"KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#{role}",
+            page=10 + idx,
+        )
+        for idx in range(8)
+    ]
+    for doc in many_docs:
+        doc.metadata["section"] = role
+
+    monkeypatch.setattr(rag_pipeline.settings, "MAX_CONTEXT_CHUNKS", 4)
+    result, calls = run_with_documents(
+        monkeypatch,
+        many_docs,
+        question=f"What authorized security control details apply to {role.replace('_', ' ')}?",
+        role=role,
+    )
+    assert 1 <= result["retrieved_chunks"] <= 4
+    assert calls["llm"] == 1
+
+
+def test_lexical_rescue_recovers_authorized_exact_fact_and_blocks_cross_role(monkeypatch):
+    class _RescueStore:
+        def __init__(self, conninfo):
+            self.conninfo = conninfo
+
+        def similarity_search(self, query, user_role, k=10):
+            # Simulate semantic top-k missing the exact four-questions chunk.
+            return [
+                make_document(
+                    0.20,
+                    "soc_analyst",
+                    "2.1 SOC Responsibilities: Analysts triage alerts.",
+                    source="KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#soc_analyst",
+                    page=8,
+                )
+            ]
+
+        def lexical_search(self, query, terms, user_role, k=6):
+            if user_role == "soc_analyst":
+                rescued = make_document(
+                    0.26,
+                    "soc_analyst",
+                    (
+                        "2.3 Security Alert Analysis: Alert analysis asks four questions in order: "
+                        "1. What fired and why? 2. What does the evidence show? "
+                        "3. Is the activity expected? 4. What is the likely adversary objective?"
+                    ),
+                    source="KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#soc_analyst",
+                    page=9,
+                )
+                rescued.metadata["section"] = "soc_analyst"
+                return [rescued]
+            # Even if a broken store leaked a soc_analyst doc to super_admin, defense-in-depth blocks it.
+            return [
+                make_document(
+                    0.26,
+                    "soc_analyst",
+                    "SOC Analyst secret alert analysis.",
+                    source="KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#soc_analyst",
+                    page=9,
+                )
+            ]
+
+    class _FakeLLM:
+        def invoke(self, _messages):
+            return type("Resp", (), {"content": "Grounded answer."})()
+
+    monkeypatch.setattr(rag_pipeline, "SupabaseVectorStore", _RescueStore)
+    monkeypatch.setattr(
+        type(rag_pipeline.settings),
+        "get_reader_connection",
+        lambda _self, role: f"postgresql://reader:secret@db.example.com:5432/{role}?sslmode=require",
+    )
+    monkeypatch.setattr(rag_pipeline, "get_llm", lambda: _FakeLLM())
+
+    soc_res = rag_pipeline.answer_question(
+        question="What four questions does the SOC Analyst role-specific guidance require when analyzing a security alert?",
+        user_role="soc_analyst",
+        account_status="approved",
+    )
+    assert soc_res["retrieved_chunks"] == 1
+    assert soc_res["sources"] == [{"source": "KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#soc_analyst", "page": 9}]
+
+    # Super Admin asking for SOC-only content must receive 0 chunks even with lexical_search present.
+    admin_res = rag_pipeline.answer_question(
+        question="What four questions does the SOC Analyst role-specific guidance require when analyzing a security alert?",
+        user_role="super_admin",
+        account_status="approved",
+    )
+    assert admin_res["retrieved_chunks"] == 0
+    assert admin_res["sources"] == []
+
+
+@pytest.mark.parametrize(
+    ("caller_role", "target_role"),
+    [
+        ("soc_analyst", "security_engineer"),
+        ("soc_analyst", "it_operations"),
+        ("soc_analyst", "super_admin"),
+        ("security_engineer", "soc_analyst"),
+        ("security_engineer", "it_operations"),
+        ("security_engineer", "super_admin"),
+        ("it_operations", "soc_analyst"),
+        ("it_operations", "security_engineer"),
+        ("it_operations", "super_admin"),
+        ("super_admin", "soc_analyst"),
+        ("super_admin", "security_engineer"),
+        ("super_admin", "it_operations"),
+    ],
+)
+def test_cross_role_isolation_all_directions(monkeypatch, caller_role, target_role):
+    foreign_doc = make_document(
+        0.15,
+        target_role,
+        f"Exclusive {target_role.replace('_', ' ')} operational procedure and restricted governance details.",
+        source=f"KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#{target_role}",
+        page=12,
+    )
+    res, calls = run_with_documents(
+        monkeypatch,
+        [foreign_doc],
+        question=f"What {target_role.replace('_', ' ')} operational procedure is restricted?",
+        role=caller_role,
+    )
+    assert res["retrieved_chunks"] == 0
+    assert res["sources"] == []
+    assert calls["llm"] == 0
+
+
+def test_ungrounded_question_abstains_across_all_roles(monkeypatch):
+    shared_doc = make_document(
+        0.35,
+        "shared",
+        "KRYPTRION uses pgvector for semantic similarity search.",
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=3,
+    )
+    for role in ("soc_analyst", "security_engineer", "it_operations", "super_admin"):
+        res, calls = run_with_documents(
+            monkeypatch,
+            [shared_doc],
+            question="What is the default Kubernetes ingress timeout in production?",
+            role=role,
+        )
+        assert res["retrieved_chunks"] == 0, role
+        assert calls["llm"] == 0

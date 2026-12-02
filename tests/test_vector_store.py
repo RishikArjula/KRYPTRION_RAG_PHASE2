@@ -272,3 +272,78 @@ def test_similarity_search_raises_on_empty_active_corpus_and_returns_empty_when_
 
     monkeypatch.setattr("psycopg.connect", lambda **_kw: _FakeConn(corpus_active=True))
     assert store.similarity_search("Out of domain query?", user_role="soc_analyst", k=4) == []
+
+
+def test_lexical_search_enforces_role_and_embedding_model_filters(monkeypatch):
+    executed = []
+
+    class _FakeEmbeddings:
+        def embed_query(self, _query: str):
+            return valid_embedding()
+
+    class _FakeRes:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    class _FakeConn:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+            if "SET search_path" in sql:
+                return _FakeRes([])
+            return _FakeRes(self._rows)
+
+    soc_row = (
+        "Alert analysis asks four questions in order.",
+        "KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#soc_analyst",
+        9,
+        0,
+        "role",
+        ["soc_analyst"],
+        "approved",
+        True,
+        "c" * 64,
+        "gemini-embedding-2",
+        {"embedding_dimensions": 384},
+        0.24,
+    )
+
+    monkeypatch.setattr("src.vector_store.get_embedding_model", lambda: _FakeEmbeddings())
+    monkeypatch.setattr("src.vector_store.register_vector", lambda _conn: None)
+    monkeypatch.setattr("src.vector_store.settings.EMBEDDING_MODEL", "gemini-embedding-2")
+    monkeypatch.setattr("psycopg.connect", lambda **_kw: _FakeConn([soc_row]))
+
+    store = SupabaseVectorStore(
+        "postgresql://reader:secret@db.example.com:5432/postgres?sslmode=require"
+    )
+
+    # Authorized role receives the matching row.
+    soc_docs = store.lexical_search(
+        "What four questions does alert analysis ask?",
+        terms=["four questions", "alert"],
+        user_role="soc_analyst",
+        k=4,
+    )
+    assert len(soc_docs) == 1
+    assert "allowed_roles @> ARRAY[%s]::text[]" in executed[-1][0]
+    assert "AND embedding_model = %s" in executed[-1][0]
+
+    # Defense-in-depth blocks foreign rows even if returned by a misbehaving DB mock.
+    admin_docs = store.lexical_search(
+        "What four questions does alert analysis ask?",
+        terms=["four questions"],
+        user_role="super_admin",
+        k=4,
+    )
+    assert admin_docs == []

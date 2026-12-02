@@ -88,7 +88,8 @@ class Settings(BaseSettings):
     VECTOR_STORE_DIR: str = "storage/faiss"
 
     # Retrieval
-    RETRIEVER_K: int = Field(default=4, gt=0)
+    RETRIEVER_K: int = Field(default=10, gt=0)
+    MAX_CONTEXT_CHUNKS: int = Field(default=4, gt=0)
     # pgvector cosine distance is lower for more relevant matches. Results
     # beyond this bound are not evidence and must not reach the LLM.
     RETRIEVER_MAX_DISTANCE: float = Field(default=0.8, ge=0.0, le=2.0)

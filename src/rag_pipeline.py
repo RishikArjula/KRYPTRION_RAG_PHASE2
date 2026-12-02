@@ -338,6 +338,7 @@ class _QuestionRequirements:
     polarity_clauses: tuple[_ClausePolarity, ...]
     is_yes_no: bool
     has_question_negation: bool
+    is_open_capability_query: bool = False
 
 
 def _stem_token(token: str) -> str:
@@ -578,6 +579,17 @@ def _extract_count_requirements(
     return requirements
 
 
+_OPEN_CAPABILITY_PREFIX_RE = re.compile(r"^(?:what|which|who)\b")
+_OPEN_CAPABILITY_STEMS = frozenset({
+    "access", "permit", "capab", "responsib", "boundari", "role",
+    "work", "architecture", "scope", "govern",
+})
+_EVIDENCE_LABEL_BOILERPLATE_RE = re.compile(
+    r"evidence\s+labels:\s*\[general\][^.]*\."
+    r"|\[(?:phase\s+(?:i{1,2}|[12])\s+proposed|kryptrion-(?:documented|unspecified)|general)\]"
+)
+
+
 def _extract_question_requirements(question: str) -> _QuestionRequirements:
     """Extract normalized stems, anchors, structural, comparison, count, and polarity cues."""
     active_question = re.split(
@@ -600,8 +612,6 @@ def _extract_question_requirements(question: str) -> _QuestionRequirements:
     for role_phrase in _ROLE_PHRASES:
         if role_phrase in single_line or role_phrase.replace(" ", "_") in single_line:
             structural.append(("role_phrase", role_phrase))
-    if re.search(r"\bfour\s+questions?\b", single_line):
-        structural.append(("exact_phrase", "four questions"))
     if "data flow" in single_line:
         structural.append(("exact_phrase", "data flow"))
 
@@ -641,6 +651,14 @@ def _extract_question_requirements(question: str) -> _QuestionRequirements:
             ):
                 anchors.append(stemmed)
 
+    is_open_capability_query = bool(
+        _OPEN_CAPABILITY_PREFIX_RE.match(single_line)
+        and (
+            bool(set(anchors) & _OPEN_CAPABILITY_STEMS)
+            or re.search(r"\b(?:what|which)\s+(?:can|may)\b", single_line)
+        )
+    )
+
     return _QuestionRequirements(
         stems=stem_set,
         anchors=anchors,
@@ -650,6 +668,7 @@ def _extract_question_requirements(question: str) -> _QuestionRequirements:
         polarity_clauses=polarity_clauses,
         is_yes_no=is_yes_no,
         has_question_negation=has_question_negation,
+        is_open_capability_query=is_open_capability_query,
     )
 
 
@@ -1139,8 +1158,16 @@ def _has_polarity_conflict(
         is_restriction_discovery = bool(
             anchor_set & _RESTRICTION_DISCOVERY_STEMS
         )
+        is_open_capability = requirements.is_open_capability_query
         if not q_prohibited:
             for qc in requirements.polarity_clauses:
+                qc_actions = qc.topic_stems - role_stems - _FRAMING_TERMS
+                if (
+                    is_open_capability
+                    and qc_actions
+                    and qc_actions <= (_OPEN_CAPABILITY_STEMS | {"action", "perform", "do"})
+                ):
+                    continue
                 focused_dc = _focused_action_clauses(
                     qc.topic_stems,
                     doc_clauses,
@@ -1166,7 +1193,7 @@ def _has_polarity_conflict(
                             and not _CLAUSE_AUX_VERB_RE.search(dc.text)
                         )
                         and not (
-                            is_restriction_discovery
+                            (is_restriction_discovery or is_open_capability)
                             and _NEGATIVE_PERMISSION_STATEMENT_RE.search(dc.text)
                         )
                     )
@@ -1201,10 +1228,20 @@ def _evaluate_structural_alignment(
         )
     }
 
+    phase_single_line = _collapse_whitespace(
+        _EVIDENCE_LABEL_BOILERPLATE_RE.sub(" ", single_line)
+    )
+    phase_cleaned_multiline = _EVIDENCE_LABEL_BOILERPLATE_RE.sub(" ", cleaned_multiline)
+    phase_sentences = [
+        _collapse_whitespace(s)
+        for s in re.split(r"[.!?\n]+", phase_cleaned_multiline)
+        if s.strip()
+    ]
+
     doc_phases: set[str] = set()
-    if re.search(r"\bphase\s+(?:i|1)\b", single_line):
+    if re.search(r"\bphase\s+(?:i|1)\b", phase_single_line):
         doc_phases.add("1")
-    if re.search(r"\bphase\s+(?:ii|2)\b", single_line):
+    if re.search(r"\bphase\s+(?:ii|2)\b", phase_single_line):
         doc_phases.add("2")
     doc_roles = {
         role
@@ -1263,7 +1300,7 @@ def _evaluate_structural_alignment(
         target_pattern = (
             r"\bphase\s+(?:i|1)\b" if value == "1" else r"\bphase\s+(?:ii|2)\b"
         )
-        if re.search(target_pattern, single_line):
+        if re.search(target_pattern, phase_single_line):
             structural_hits.add(("phase", value))
         other_phases = doc_phases - requested_phases
         if other_phases:
@@ -1272,7 +1309,7 @@ def _evaluate_structural_alignment(
                 else r"\bphase\s+(?:i|1)\b"
             )
             has_isolated_target_support = False
-            for sent in sentences:
+            for sent in phase_sentences:
                 for sub in _SUBCLAUSE_SPLIT_RE.split(sent):
                     sub_clean = sub.strip()
                     if not sub_clean:
@@ -1520,8 +1557,9 @@ _TRUNCATION_REFUTATION_RE = re.compile(
 def _chunks_contradict(
     selected_clauses: list[tuple[_ClausePolarity, ...]],
     candidate_clauses: tuple[_ClausePolarity, ...],
+    non_role_anchors: frozenset[str] = frozenset(),
 ) -> bool:
-    """Detect direct polarity contradictions on matching action+target clauses."""
+    """Detect direct polarity contradictions on matching question-relevant action+target clauses."""
     for prev_clauses in selected_clauses:
         for pc in prev_clauses:
             pc_actions = pc.topic_stems - _ROLE_TOKEN_STEMS - _FRAMING_TERMS - _COHERENCE_GENERIC_TERMS
@@ -1534,6 +1572,8 @@ def _chunks_contradict(
                 shared_actions = pc_actions & cc_actions
                 max_len = max(len(pc_actions), len(cc_actions))
                 if len(shared_actions) < 2 or (len(shared_actions) / max_len) < 0.65:
+                    continue
+                if non_role_anchors and not (shared_actions & non_role_anchors):
                     continue
                 if pc.text in cc.text or cc.text in pc.text:
                     longer_text = pc.text if len(pc.text) >= len(cc.text) else cc.text
@@ -1626,6 +1666,8 @@ def _select_sufficient_evidence(question, documents):
     covered_anchors: set[str] = set()
     covered_structural: set[tuple[str, str]] = set()
     required_structural = set(requirements.structural)
+    non_role_anchors = frozenset(set(anchors) - _ROLE_TOKEN_STEMS)
+    max_context_chunks = max(1, int(settings.MAX_CONTEXT_CHUNKS))
     has_contradiction = False
 
     for candidate in scored_candidates:
@@ -1643,8 +1685,16 @@ def _select_sufficient_evidence(question, documents):
         new_structural = structural_hits - covered_structural
 
         if selected:
-            if _chunks_contradict(selected_clauses, doc_clauses):
-                has_contradiction = True
+            if _chunks_contradict(
+                selected_clauses,
+                doc_clauses,
+                non_role_anchors=non_role_anchors,
+            ):
+                if (
+                    requirements.is_yes_no
+                    or len(matched_anchors) >= max(2, math.ceil(len(primary[4]) * 0.5))
+                ):
+                    has_contradiction = True
                 continue
 
             structural_already_met = not (required_structural - covered_structural)
@@ -1662,6 +1712,9 @@ def _select_sufficient_evidence(question, documents):
             needs_more_evidence = not (
                 coverage_met and structural_already_met and comparison_met and count_met
             )
+
+            if len(selected) >= max_context_chunks and not needs_more_evidence:
+                break
 
             if (
                 best_coverage >= _STRONG_ANCHOR_COVERAGE
@@ -1739,7 +1792,34 @@ def _select_sufficient_evidence(question, documents):
     ):
         return []
 
-    return selected
+    return selected[:max_context_chunks]
+
+
+def _extract_lexical_rescue_terms(question: str) -> list[str]:
+    """Extract sanitized lexical rescue phrases/anchors for authorized fallback search."""
+    cleaned, raw_tokens, stemmed_tokens, _ = _normalize_evidence_text(question)
+    single_line = _collapse_whitespace(cleaned)
+    terms: list[str] = []
+    if re.search(r"\bfour\s+questions?\b", single_line):
+        terms.append("four questions")
+    if "data flow" in single_line:
+        terms.append("data flow")
+
+    for raw_token, stemmed in zip(raw_tokens, stemmed_tokens):
+        if (
+            raw_token in _STOPWORDS
+            or stemmed in _STOPWORDS
+            or raw_token in _FRAMING_TERMS
+            or stemmed in _FRAMING_TERMS
+            or stemmed in _ROLE_TOKEN_STEMS
+            or len(raw_token) < 3
+        ):
+            continue
+        if raw_token not in terms:
+            terms.append(raw_token)
+        if len(terms) >= 6:
+            break
+    return terms
 
 
 def get_llm():
@@ -1845,6 +1925,22 @@ def answer_question(
         # reach prompt construction, even if a custom store returns extras.
         documents = _filter_relevant_documents(documents)
         documents = _select_sufficient_evidence(question, documents)
+
+        if not documents and hasattr(vector_store, "lexical_search"):
+            rescue_terms = _extract_lexical_rescue_terms(question)
+            if rescue_terms:
+                rescue_documents = vector_store.lexical_search(
+                    query=question.strip(),
+                    terms=rescue_terms,
+                    user_role=role,
+                    k=min(settings.RETRIEVER_K, 6),
+                )
+                rescue_documents = filter_authorized_documents(
+                    rescue_documents,
+                    role,
+                )
+                rescue_documents = _filter_relevant_documents(rescue_documents)
+                documents = _select_sufficient_evidence(question, rescue_documents)
 
         if not documents:
             return {
