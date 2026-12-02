@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     LLM_PROVIDER: str = "groq"
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "openai/gpt-oss-120b"
+    GEMINI_LLM_MODEL: str = "gemini-2.5-flash"
+    GEMINI_LLM_BACKUP_ENABLED: bool = True
     XAI_API_KEY: str = ""
     XAI_MODEL: str = "grok-3"
     LLM_TEMPERATURE: float = Field(default=0.0, ge=0.0, le=2.0)
@@ -280,6 +282,7 @@ def print_configuration() -> None:
     print(f"Application: {settings.APP_NAME}")
     print(f"Environment: {settings.APP_ENV}")
     print(f"LLM Provider: {settings.LLM_PROVIDER}")
+    print(f"Backup LLM Model: {settings.GEMINI_LLM_MODEL}")
     print(f"Embedding Model: {settings.EMBEDDING_MODEL}")
     print(f"Embedding Dimensions: {settings.EMBEDDING_DIMENSIONS}")
     print(f"Chunk Size: {settings.CHUNK_SIZE}")

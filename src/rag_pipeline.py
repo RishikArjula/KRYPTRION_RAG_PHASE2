@@ -4,6 +4,7 @@
 import inspect
 import logging
 import math
+import os
 import re
 from dataclasses import dataclass
 from numbers import Real
@@ -1907,6 +1908,144 @@ def _extract_lexical_rescue_terms(
     return terms[:6]
 
 
+_ELIGIBLE_LLM_FALLBACK_STATUS_CODES = frozenset({401, 403, 404, 408, 429})
+_ELIGIBLE_GROQ_ERROR_NAMES = frozenset({
+    "APIConnectionError",
+    "APITimeoutError",
+    "AuthenticationError",
+    "InternalServerError",
+    "NotFoundError",
+    "PermissionDeniedError",
+    "RateLimitError",
+})
+_ELIGIBLE_HTTPX_ERROR_NAMES = frozenset({
+    "ConnectError",
+    "ConnectTimeout",
+    "PoolTimeout",
+    "ReadTimeout",
+    "RemoteProtocolError",
+    "TimeoutException",
+    "TransportError",
+    "WriteTimeout",
+})
+
+
+class GeminiBackupLLM:
+    """Google GenAI backup LLM wrapper reusing the existing GEMINI_API_KEY."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model_name: str | None = None,
+        temperature: float | None = None,
+        timeout_ms: int = 30_000,
+    ) -> None:
+        resolved_key = (
+            api_key
+            if api_key is not None
+            else (settings.GEMINI_API_KEY or os.environ.get("GEMINI_API_KEY", ""))
+        )
+        if not isinstance(resolved_key, str) or not resolved_key.strip():
+            raise RuntimeError("GEMINI_API_KEY is not configured for backup LLM.")
+        self._api_key = resolved_key.strip()
+        self.model_name = (model_name or settings.GEMINI_LLM_MODEL).strip()
+        self.temperature = (
+            settings.LLM_TEMPERATURE if temperature is None else float(temperature)
+        )
+        self.timeout_ms = timeout_ms
+        self._client = None
+
+    def _get_client(self):
+        if self._client is None:
+            from google import genai
+            from google.genai import types
+
+            self._client = genai.Client(
+                api_key=self._api_key,
+                http_options=types.HttpOptions(timeout=self.timeout_ms),
+            )
+        return self._client
+
+    def invoke(self, messages):
+        """Invoke Gemini generative model using the same system and human prompt messages."""
+        from google.genai import types
+
+        system_parts: list[str] = []
+        user_parts: list[str] = []
+        for message in messages:
+            content = getattr(message, "content", None)
+            if not isinstance(content, str) or not content.strip():
+                continue
+            msg_type = str(getattr(message, "type", "")).lower()
+            if msg_type == "system":
+                system_parts.append(content.strip())
+            else:
+                user_parts.append(content.strip())
+
+        if not user_parts:
+            raise ValueError("A non-empty prompt is required for Gemini backup.")
+
+        config_kwargs: dict[str, object] = {"temperature": self.temperature}
+        if system_parts:
+            config_kwargs["system_instruction"] = "\n\n".join(system_parts)
+
+        client = self._get_client()
+        response = client.models.generate_content(
+            model=self.model_name,
+            contents="\n\n".join(user_parts),
+            config=types.GenerateContentConfig(**config_kwargs),
+        )
+        text = getattr(response, "text", None)
+        if not isinstance(text, str) or not text.strip():
+            raise RuntimeError("Gemini backup LLM returned an empty response.")
+        return type("_GeminiResponse", (), {"content": text})()
+
+
+def get_backup_llm():
+    """Initialize the Gemini backup language model."""
+    return GeminiBackupLLM(
+        model_name=settings.GEMINI_LLM_MODEL,
+        temperature=settings.LLM_TEMPERATURE,
+    )
+
+
+def _is_eligible_llm_fallback_error(error: BaseException, *, stage: str) -> bool:
+    """Return True only for eligible Groq provider/transient/config errors."""
+    if settings.LLM_PROVIDER != "groq" or not settings.GEMINI_LLM_BACKUP_ENABLED:
+        return False
+
+    ctx = extract_safe_error_context(error, default_stage=stage)
+    status_code = ctx.get("status_code")
+    if isinstance(status_code, int) and (
+        status_code in _ELIGIBLE_LLM_FALLBACK_STATUS_CODES
+        or 500 <= status_code < 600
+    ):
+        return True
+
+    if stage == "llm_init" and isinstance(error, RuntimeError):
+        return True
+
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (TimeoutError, ConnectionError, OSError)):
+            return True
+        cls_name = type(current).__name__
+        mod_name = type(current).__module__
+        if mod_name.startswith("groq") and cls_name in _ELIGIBLE_GROQ_ERROR_NAMES:
+            return True
+        if mod_name.startswith("httpx") and cls_name in _ELIGIBLE_HTTPX_ERROR_NAMES:
+            return True
+        current = (
+            current.__cause__
+            if current.__cause__ is not None
+            else current.__context__
+        )
+
+    return False
+
+
 def get_llm():
     """Initialize the configured language model."""
 
@@ -2059,16 +2198,58 @@ def answer_question(
             user_role=role,
         )
 
-        stage = "llm_init"
-        llm = get_llm()
-        stage = "llm_invoke"
-        response = llm.invoke(messages)
+        provider_used = settings.LLM_PROVIDER
+        try:
+            stage = "llm_init"
+            llm = get_llm()
+            stage = "llm_invoke"
+            response = llm.invoke(messages)
+            stage = "llm_response"
+            answer = getattr(response, "content", None)
 
-        stage = "llm_response"
-        answer = getattr(response, "content", None)
+            if not isinstance(answer, str) or not answer.strip():
+                raise RuntimeError("The language model returned an invalid response.")
+        except Exception as primary_error:
+            gemini_key = settings.GEMINI_API_KEY or os.environ.get("GEMINI_API_KEY", "")
+            has_gemini_key = isinstance(gemini_key, str) and bool(gemini_key.strip())
+            if not (
+                has_gemini_key
+                and _is_eligible_llm_fallback_error(primary_error, stage=stage)
+            ):
+                raise
 
-        if not isinstance(answer, str) or not answer.strip():
-            raise RuntimeError("The language model returned an invalid response.")
+            logger.warning(
+                "Primary LLM failed; attempting backup provider (primary=%s backup=gemini %s)",
+                settings.LLM_PROVIDER,
+                format_safe_error_fields(primary_error, default_stage=stage),
+            )
+            try:
+                stage = "llm_backup_init"
+                backup_llm = get_backup_llm()
+                stage = "llm_backup_invoke"
+                response = backup_llm.invoke(messages)
+                stage = "llm_backup_response"
+                answer = getattr(response, "content", None)
+
+                if not isinstance(answer, str) or not answer.strip():
+                    raise RuntimeError(
+                        "The backup language model returned an invalid response."
+                    )
+                provider_used = "gemini"
+            except Exception as backup_error:
+                logger.error(
+                    "Backup LLM failed (primary=%s backup=gemini %s)",
+                    settings.LLM_PROVIDER,
+                    format_safe_error_fields(
+                        backup_error, default_stage="llm_backup_invoke"
+                    ),
+                )
+                raise PipelineStageError(
+                    "Both primary and backup language models failed.",
+                    stage="llm_backup_invoke",
+                ) from backup_error
+
+        logger.info("RAG answer generated (provider=%s)", provider_used)
 
         sources = _build_sources(documents)
 

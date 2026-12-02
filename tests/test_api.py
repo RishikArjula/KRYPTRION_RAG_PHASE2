@@ -2290,6 +2290,7 @@ def test_chat_logs_sanitized_groq_llm_failure(client, monkeypatch, caplog):
             raise _FakeGroqError()
 
     _configure_chat_test_settings(monkeypatch)
+    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_LLM_BACKUP_ENABLED", False)
     monkeypatch.setattr("src.vector_store.get_embedding_model", lambda: _FakeEmbeddings())
     monkeypatch.setattr("src.vector_store.register_vector", lambda _conn: None)
     monkeypatch.setattr("psycopg.connect", lambda **_kw: _RoleConn())
@@ -2310,3 +2311,178 @@ def test_chat_logs_sanitized_groq_llm_failure(client, monkeypatch, caplog):
     assert "GROQ_SECRET_XYZ" not in caplog.text
     assert "RESTRICTED_CHUNK_SECRET_BODY" not in caplog.text
     assert "containment steps" not in caplog.text
+
+
+@pytest.mark.parametrize("role_name", SHARED_ROLES)
+def test_chat_uses_gemini_backup_on_groq_429_for_all_roles_preserving_isolation(
+    client, monkeypatch, caplog, role_name
+):
+    from src import rag_pipeline
+
+    class _FakeEmbeddings:
+        def embed_query(self, _text):
+            return [0.1] * 384
+
+    class _RoleConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None):
+            class _Res:
+                def __init__(self, rows):
+                    self._rows = rows
+
+                def fetchall(self):
+                    return self._rows
+
+                def fetchone(self):
+                    return (True,)
+
+            if "SET search_path" in sql:
+                return _Res([])
+            assert params[1] == role_name
+            assert params[2] == "gemini-embedding-2"
+            row = (
+                f"Authoritative {role_name} guidance for containment steps.",
+                f"role_{role_name}.pdf",
+                2,
+                0,
+                "role",
+                [role_name],
+                "approved",
+                True,
+                "e" * 64,
+                "gemini-embedding-2",
+                {"embedding_dimensions": 384},
+                0.15,
+            )
+            return _Res([row])
+
+    class _GroqRateLimit(Exception):
+        def __init__(self):
+            super().__init__("GROQ_KEY_LEAK_429")
+            self.status_code = 429
+
+    class _FailingGroq:
+        def invoke(self, _messages):
+            raise _GroqRateLimit()
+
+    class _BackupGemini:
+        def invoke(self, messages):
+            # Ensure only the authenticated role's context reached backup LLM.
+            human_text = messages[1].content
+            assert f"Authoritative {role_name} guidance" in human_text
+            for other in SHARED_ROLES:
+                if other != role_name:
+                    assert f"Authoritative {other} guidance" not in human_text
+            return type("Resp", (), {"content": f"Gemini backup response for {role_name}."})()
+
+    _configure_chat_test_settings(monkeypatch)
+    monkeypatch.setattr(rag_pipeline.settings, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_LLM_BACKUP_ENABLED", True)
+    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_API_KEY", "GEMINI_SECRET_DO_NOT_LOG")
+    monkeypatch.setattr("src.vector_store.get_embedding_model", lambda: _FakeEmbeddings())
+    monkeypatch.setattr("src.vector_store.register_vector", lambda _conn: None)
+    monkeypatch.setattr("psycopg.connect", lambda **_kw: _RoleConn())
+    monkeypatch.setattr(rag_pipeline, "get_llm", lambda: _FailingGroq())
+    monkeypatch.setattr(rag_pipeline, "get_backup_llm", lambda: _BackupGemini())
+
+    set_identity(role=role_name, status="approved", user_id=f"user-backup-{role_name}")
+    with caplog.at_level("INFO"):
+        resp = client.post(
+            "/api/v1/chat",
+            json={"question": "What are the containment steps?"},
+        )
+
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload == {
+        "answer": f"Gemini backup response for {role_name}.",
+        "sources": [{"source": f"role_{role_name}.pdf", "page": 2}],
+        "retrieved_chunks": 1,
+    }
+    assert "provider=gemini" in caplog.text
+    assert "GEMINI_SECRET_DO_NOT_LOG" not in caplog.text
+    assert "GROQ_KEY_LEAK_429" not in caplog.text
+
+
+def test_chat_returns_503_when_both_groq_and_gemini_backup_fail(client, monkeypatch, caplog):
+    from src import rag_pipeline
+
+    class _FakeEmbeddings:
+        def embed_query(self, _text):
+            return [0.1] * 384
+
+    class _RoleConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None):
+            class _Res:
+                def __init__(self, rows):
+                    self._rows = rows
+
+                def fetchall(self):
+                    return self._rows
+
+                def fetchone(self):
+                    return (True,)
+
+            if "SET search_path" in sql:
+                return _Res([])
+            row = (
+                "Containment steps runbook SECRET_CONTENT_BODY.",
+                "role_super_admin.pdf",
+                1,
+                0,
+                "role",
+                ["super_admin"],
+                "approved",
+                True,
+                "f" * 64,
+                "gemini-embedding-2",
+                {"embedding_dimensions": 384},
+                0.15,
+            )
+            return _Res([row])
+
+    class _FailingGroq:
+        def invoke(self, _messages):
+            err = RuntimeError("GROQ_SECRET_999")
+            err.status_code = 503
+            raise err
+
+    class _FailingBackup:
+        def invoke(self, _messages):
+            err = RuntimeError("GEMINI_SECRET_999")
+            err.status_code = 503
+            raise err
+
+    _configure_chat_test_settings(monkeypatch)
+    monkeypatch.setattr(rag_pipeline.settings, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_LLM_BACKUP_ENABLED", True)
+    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_API_KEY", "GEMINI_SECRET_999")
+    monkeypatch.setattr("src.vector_store.get_embedding_model", lambda: _FakeEmbeddings())
+    monkeypatch.setattr("src.vector_store.register_vector", lambda _conn: None)
+    monkeypatch.setattr("psycopg.connect", lambda **_kw: _RoleConn())
+    monkeypatch.setattr(rag_pipeline, "get_llm", lambda: _FailingGroq())
+    monkeypatch.setattr(rag_pipeline, "get_backup_llm", lambda: _FailingBackup())
+
+    set_identity(role="super_admin", status="approved", user_id="user-both-fail")
+    with caplog.at_level("ERROR"):
+        resp = client.post(
+            "/api/v1/chat",
+            json={"question": "What are the containment steps?"},
+        )
+
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "The RAG service is temporarily unavailable."}
+    assert "GROQ_SECRET_999" not in caplog.text
+    assert "GEMINI_SECRET_999" not in caplog.text
+    assert "SECRET_CONTENT_BODY" not in caplog.text
