@@ -413,3 +413,163 @@ class SupabaseVectorStore:
                 "Check the reader connection and database permissions.",
                 stage=stage,
             ) from error
+
+    def lexical_search(
+        self,
+        query: str,
+        terms: Sequence[str],
+        user_role: str,
+        k: int = 4,
+    ) -> list[Document]:
+        """Search active, approved, authorized chunks matching lexical terms."""
+
+        role = normalize_role(user_role)
+
+        if role is None:
+            raise PermissionError("Invalid user role.")
+
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("A valid search query is required.")
+
+        if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+            raise ValueError("Search result count must be positive.")
+
+        clean_terms: list[str] = []
+        for raw_term in terms:
+            if not isinstance(raw_term, str):
+                continue
+            normalized = " ".join(raw_term.strip().lower().split())
+            if len(normalized) >= 3 and normalized not in clean_terms:
+                clean_terms.append(normalized)
+            if len(clean_terms) >= 6:
+                break
+
+        if not clean_terms:
+            return []
+
+        stage = "embedding_query"
+        try:
+            query_vector = self.embeddings.embed_query(query.strip())
+            query_vector = self._validate_query_embedding(query_vector)
+            vector = Vector(query_vector)
+
+            like_patterns = [f"%{term}%" for term in clean_terms]
+            score_expr = " + ".join(
+                ["CASE WHEN content ILIKE %s THEN 1 ELSE 0 END"] * len(like_patterns)
+            )
+            any_ilike = " OR ".join(["content ILIKE %s"] * len(like_patterns))
+
+            sql = f"""
+                SELECT
+                    content,
+                    source,
+                    page_number,
+                    chunk_index,
+                    access_scope,
+                    allowed_roles,
+                    classification_status,
+                    is_active,
+                    content_hash,
+                    embedding_model,
+                    metadata,
+                    embedding <=> %s AS distance
+                FROM rag.document_chunks
+                WHERE classification_status = 'approved'
+                  AND is_active = TRUE
+                  AND allowed_roles @> ARRAY[%s]::text[]
+                  AND access_scope IN ('shared', 'role')
+                  AND embedding_model = %s
+                  AND embedding <=> %s <= %s
+                  AND ({any_ilike})
+                ORDER BY ({score_expr}) DESC, embedding <=> %s
+                LIMIT %s
+            """
+            params = (
+                vector,
+                role,
+                settings.EMBEDDING_MODEL,
+                vector,
+                settings.RETRIEVER_MAX_DISTANCE,
+                *like_patterns,
+                *like_patterns,
+                vector,
+                k,
+            )
+
+            stage = "db_connect"
+            with self._connect() as conn:
+                stage = "vector_search"
+                rows = conn.execute(sql, params).fetchall()
+
+            results = []
+            for row in rows:
+                (
+                    content,
+                    source,
+                    page_number,
+                    chunk_index,
+                    access_scope,
+                    allowed_roles,
+                    classification_status,
+                    is_active,
+                    content_hash,
+                    embedding_model,
+                    extra_metadata,
+                    distance,
+                ) = row
+
+                if (
+                    not isinstance(content, str)
+                    or not content.strip()
+                    or not isinstance(extra_metadata, dict)
+                    or not isinstance(allowed_roles, (list, tuple))
+                    or not isinstance(is_active, bool)
+                    or isinstance(distance, bool)
+                    or not isinstance(distance, Real)
+                    or not math.isfinite(float(distance))
+                ):
+                    logger.warning(
+                        "Skipping malformed lexical search result."
+                    )
+                    continue
+
+                metadata = dict(extra_metadata)
+                metadata.update({
+                    "source": source,
+                    "page_number": page_number,
+                    "chunk_index": chunk_index,
+                    "access_scope": access_scope,
+                    "allowed_roles": list(allowed_roles),
+                    "classification_status": classification_status,
+                    "is_active": is_active,
+                    "content_hash": content_hash,
+                    "embedding_model": embedding_model,
+                    "embedding_dimensions": settings.EMBEDDING_DIMENSIONS,
+                    "similarity_distance": float(distance),
+                })
+
+                if not can_access_document(role, metadata):
+                    continue
+
+                results.append(
+                    Document(
+                        page_content=content,
+                        metadata=metadata,
+                    )
+                )
+
+            return results
+
+        except (ValueError, PermissionError):
+            raise
+
+        except Exception as error:
+            logger.error(
+                "Supabase lexical search failed (%s)",
+                format_safe_error_fields(error, default_stage=stage),
+            )
+            raise PipelineStageError(
+                "Supabase vector search failed. "
+                "Check the reader connection and database permissions.",
+                stage=stage,
+            ) from error
