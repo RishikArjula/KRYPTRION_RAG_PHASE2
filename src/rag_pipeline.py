@@ -22,6 +22,7 @@ from src.diagnostics import (
     PipelineStageError,
     extract_safe_error_context,
     format_safe_error_fields,
+    format_safe_llm_event,
 )
 from src.prompts import build_rag_prompt
 from src.retriever import retrieve_documents
@@ -2219,9 +2220,15 @@ def answer_question(
                 raise
 
             logger.warning(
-                "Primary LLM failed; attempting backup provider (primary=%s backup=gemini %s)",
-                settings.LLM_PROVIDER,
-                format_safe_error_fields(primary_error, default_stage=stage),
+                "Primary LLM failed; attempting backup provider (%s)",
+                format_safe_llm_event(
+                    provider="groq",
+                    model=settings.GROQ_MODEL,
+                    mode="primary",
+                    status="failure",
+                    error=primary_error,
+                    default_stage=stage,
+                ),
             )
             try:
                 stage = "llm_backup_init"
@@ -2238,10 +2245,14 @@ def answer_question(
                 provider_used = "gemini"
             except Exception as backup_error:
                 logger.error(
-                    "Backup LLM failed (primary=%s backup=gemini %s)",
-                    settings.LLM_PROVIDER,
-                    format_safe_error_fields(
-                        backup_error, default_stage="llm_backup_invoke"
+                    "Backup LLM failed (%s)",
+                    format_safe_llm_event(
+                        provider="gemini",
+                        model=settings.GEMINI_LLM_MODEL,
+                        mode="fallback",
+                        status="failure",
+                        error=backup_error,
+                        default_stage="llm_backup_invoke",
                     ),
                 )
                 raise PipelineStageError(
@@ -2249,7 +2260,26 @@ def answer_question(
                     stage="llm_backup_invoke",
                 ) from backup_error
 
-        logger.info("RAG answer generated (provider=%s)", provider_used)
+        if provider_used == "gemini":
+            logger.info(
+                "RAG answer generated (%s)",
+                format_safe_llm_event(
+                    provider="gemini",
+                    model=settings.GEMINI_LLM_MODEL,
+                    mode="fallback",
+                    status="success",
+                ),
+            )
+        elif provider_used == "groq":
+            logger.info(
+                "RAG answer generated (%s)",
+                format_safe_llm_event(
+                    provider="groq",
+                    model=settings.GROQ_MODEL,
+                    mode="primary",
+                    status="success",
+                ),
+            )
 
         sources = _build_sources(documents)
 
