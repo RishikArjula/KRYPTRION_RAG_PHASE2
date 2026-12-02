@@ -2176,3 +2176,183 @@ def test_ungrounded_question_abstains_across_all_roles(monkeypatch):
         )
         assert res["retrieved_chunks"] == 0, role
         assert calls["llm"] == 0
+
+
+@pytest.mark.parametrize(
+    "role",
+    ["soc_analyst", "security_engineer", "it_operations", "super_admin"],
+)
+def test_first_person_capability_and_permission_queries_all_roles(monkeypatch, role):
+    role_title = role.replace("_", " ").title()
+    own_doc = make_document(
+        0.24,
+        role,
+        (
+            f"Section {role_title} Knowledge: The {role_title} role has explicit permissions "
+            f"and authorized access boundaries within KRYPTRION."
+        ),
+        source=f"KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#{role}",
+        page=10,
+    )
+    own_doc.metadata["section"] = role
+
+    for question in (
+        "What are my permissions?",
+        "What can I do?",
+        "What can I access?",
+    ):
+        res, calls = run_with_documents(
+            monkeypatch,
+            [own_doc],
+            question=question,
+            role=role,
+        )
+        assert res["retrieved_chunks"] == 1, (role, question)
+        assert calls["llm"] == 1
+
+    # Question-supplied role must never override authenticated role or admit foreign chunks.
+    other_role = "super_admin" if role != "super_admin" else "soc_analyst"
+    foreign_doc = make_document(
+        0.18,
+        other_role,
+        f"{other_role.replace('_', ' ')} has elevated permissions and access.",
+        source=f"KRYPTRION_ROLE_BASED_KNOWLEDGE_REPAIRED.pdf#{other_role}",
+        page=26,
+    )
+    res_spoof, calls_spoof = run_with_documents(
+        monkeypatch,
+        [own_doc, foreign_doc],
+        question=f"What can I do as {other_role.replace('_', ' ')}?",
+        role=role,
+    )
+    assert res_spoof["retrieved_chunks"] == 0
+    assert calls_spoof["llm"] == 0
+
+    # Unrelated chunk must still abstain on "What can I do?".
+    unrelated_doc = make_document(
+        0.30,
+        "shared",
+        "TLS certificates use SHA-256 signatures for transport encryption.",
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=4,
+    )
+    res_unrel, calls_unrel = run_with_documents(
+        monkeypatch,
+        [unrelated_doc],
+        question="What can I do?",
+        role=role,
+    )
+    assert res_unrel["retrieved_chunks"] == 0
+    assert calls_unrel["llm"] == 0
+
+
+@pytest.mark.parametrize(
+    "role",
+    ["soc_analyst", "security_engineer", "it_operations", "super_admin"],
+)
+def test_rbac_rls_and_phase_comparison_all_roles(monkeypatch, role):
+    rbac_doc = make_document(
+        0.19,
+        "shared",
+        (
+            "Role-based access control restricts each authenticated user to authorized "
+            "capabilities and shared security documentation."
+        ),
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=5,
+    )
+    res_rbac, calls_rbac = run_with_documents(
+        monkeypatch,
+        [rbac_doc],
+        question="Explain RBAC in KRYPTRION.",
+        role=role,
+    )
+    assert res_rbac["retrieved_chunks"] == 1, role
+    assert calls_rbac["llm"] == 1
+
+    rls_doc = make_document(
+        0.25,
+        "shared",
+        (
+            "Supabase enforces row-level security policies on document chunks so "
+            "each database reader only selects authorized rows."
+        ),
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=6,
+    )
+    res_rls, calls_rls = run_with_documents(
+        monkeypatch,
+        [rls_doc],
+        question="What is Supabase RLS?",
+        role=role,
+    )
+    assert res_rls["retrieved_chunks"] == 1, role
+    assert calls_rls["llm"] == 1
+
+    phase_both_doc = make_document(
+        0.26,
+        "shared",
+        (
+            "Phase I Copilot provides a deterministic analyst workflow, whereas "
+            "Phase II RAG adds role-scoped pgvector retrieval."
+        ),
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=7,
+    )
+    res_phase, calls_phase = run_with_documents(
+        monkeypatch,
+        [phase_both_doc],
+        question="What is the difference between Phase I and Phase II?",
+        role=role,
+    )
+    assert res_phase["retrieved_chunks"] == 1, role
+    assert calls_phase["llm"] == 1
+
+    # Single-phase-only evidence must still be rejected for Phase I vs Phase II comparison.
+    phase_one_only = make_document(
+        0.22,
+        "shared",
+        "Phase I Copilot provides a deterministic analyst workflow.",
+        source="Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+        page=7,
+    )
+    res_single, calls_single = run_with_documents(
+        monkeypatch,
+        [phase_one_only],
+        question="What is the difference between Phase I and Phase II?",
+        role=role,
+    )
+    assert res_single["retrieved_chunks"] == 0, role
+    assert calls_single["llm"] == 0
+
+
+def test_pronoun_anchor_acronym_lexical_and_phase_comparison_unit_helpers():
+    reqs_perm = rag_pipeline._extract_question_requirements("What are my permissions?")
+    assert reqs_perm.anchors == ["permit"]
+    assert "my" not in reqs_perm.anchors
+
+    reqs_cap = rag_pipeline._extract_question_requirements(
+        "What can I do?",
+        user_role="super_admin",
+    )
+    assert reqs_cap.anchors == ["super", "admin"]
+    assert reqs_cap.is_open_capability_query is True
+
+    reqs_phase = rag_pipeline._extract_question_requirements(
+        "What is the difference between Phase I and Phase II?"
+    )
+    assert (frozenset({"phase_1"}), frozenset({"phase_2"})) in reqs_phase.comparison_pairs
+
+    rbac_terms = rag_pipeline._extract_lexical_rescue_terms("Explain RBAC in KRYPTRION.")
+    assert "rbac" in rbac_terms
+    assert "role-based access control" in rbac_terms
+
+    rls_terms = rag_pipeline._extract_lexical_rescue_terms("What is Supabase RLS?")
+    assert "rls" in rls_terms
+    assert "row-level security" in rls_terms
+
+    cap_terms = rag_pipeline._extract_lexical_rescue_terms(
+        "What can I do?",
+        user_role="it_operations",
+    )
+    assert "it operations" in cap_terms
