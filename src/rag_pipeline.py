@@ -46,10 +46,10 @@ _STOPWORDS = frozenset({
 
 _FRAMING_TERMS = frozenset({
     "absent", "answer", "authorized", "based", "clarify", "compare", "content",
-    "corpus", "describe", "described", "differ", "difference", "different",
-    "discuss", "discussed", "document", "documented", "documentation",
-    "existing", "explain", "first", "follow", "followed", "following",
-    "follows", "general", "guidance", "here",
+    "corpus", "cover", "covered", "covers", "describe", "described", "differ",
+    "difference", "different", "discuss", "discussed", "document",
+    "documented", "documentation", "existing", "explain", "first", "follow",
+    "followed", "following", "follows", "general", "guidance", "here",
     "identif", "information", "intended", "kryptrion", "mak", "make",
     "material", "mean", "mention", "part", "parts", "perform", "previou",
     "previous", "principle", "principles", "reference", "references",
@@ -609,6 +609,24 @@ _EVIDENCE_LABEL_BOILERPLATE_RE = re.compile(
 )
 
 
+_ANCHOR_CORPUS_NAV_RE = re.compile(
+    r"\bshared\s+(?:reference|knowledge|document|documents|corpus|base|kb)"
+    r"(?:\s+(?:base|documents?|kb))?\b"
+)
+_ANCHOR_GENERIC_KEY_MODIFIER_RE = re.compile(
+    r"\bkey\s+(?=(?:cybersecurity|security|concept|concepts|principle|principles|"
+    r"practice|practices|topic|topics|point|points|takeaway|takeaways|"
+    r"responsib\w*|dut(?:y|ies)|control|controls)\b)"
+)
+
+
+def _strip_anchor_navigation_phrases(single_line: str) -> str:
+    """Remove generic corpus-navigation phrases and 'key <topic>' modifiers for anchor extraction."""
+    stripped = _ANCHOR_CORPUS_NAV_RE.sub(" ", single_line)
+    stripped = _ANCHOR_GENERIC_KEY_MODIFIER_RE.sub(" ", stripped)
+    return _collapse_whitespace(stripped)
+
+
 def _extract_question_requirements(
     question: str,
     user_role: str | None = None,
@@ -648,8 +666,13 @@ def _extract_question_requirements(
         for clause in polarity_clauses
     )
 
+    anchor_source = _strip_anchor_navigation_phrases(single_line)
+    _, anchor_raw_tokens, anchor_stemmed_tokens, _ = _normalize_evidence_text(
+        anchor_source
+    )
+
     anchors: list[str] = []
-    for raw_token, stemmed in zip(raw_tokens, stemmed_tokens):
+    for raw_token, stemmed in zip(anchor_raw_tokens, anchor_stemmed_tokens):
         if (
             raw_token in _STOPWORDS
             or stemmed in _STOPWORDS
@@ -1839,8 +1862,10 @@ def _extract_lexical_rescue_terms(
     user_role: str | None = None,
 ) -> list[str]:
     """Extract sanitized lexical rescue phrases/anchors for authorized fallback search."""
-    cleaned, raw_tokens, stemmed_tokens, _ = _normalize_evidence_text(question)
+    cleaned, _, _, _ = _normalize_evidence_text(question)
     single_line = _collapse_whitespace(cleaned)
+    anchor_line = _strip_anchor_navigation_phrases(single_line)
+    _, raw_tokens, stemmed_tokens, _ = _normalize_evidence_text(anchor_line)
     terms: list[str] = []
     if re.search(r"\bfour\s+questions?\b", single_line):
         terms.append("four questions")
