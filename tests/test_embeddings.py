@@ -112,3 +112,16 @@ def test_get_embedding_model_provider_dispatch_and_caching(monkeypatch):
         assert m1 is m2
     finally:
         get_embedding_model.cache_clear()
+
+
+def test_gemini_embeddings_default_timeout_ms_and_timeout_error():
+    emb = GeminiEmbeddings(api_key="test-key-value")
+    assert emb.timeout_ms == 10_000
+
+    class _TimeoutModels:
+        def embed_content(self, **_kwargs):
+            raise TimeoutError("Embedding request timed out")
+
+    emb._client = SimpleNamespace(models=_TimeoutModels())
+    with pytest.raises(TimeoutError):
+        emb.embed_query("What is phishing?")

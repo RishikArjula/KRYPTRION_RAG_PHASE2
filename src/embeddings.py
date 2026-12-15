@@ -22,7 +22,7 @@ class GeminiEmbeddings:
         api_key: str | None = None,
         model_name: str = GEMINI_EMBEDDING_MODEL,
         dimensions: int = SUPPORTED_EMBEDDING_DIMENSIONS,
-        timeout_ms: int = 15_000,
+        timeout_ms: int = 10_000,
         batch_size: int = 50,
     ) -> None:
         resolved_key = (
