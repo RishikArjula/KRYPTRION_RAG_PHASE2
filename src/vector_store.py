@@ -74,7 +74,7 @@ def _parse_reader_database_url(database_url: str) -> dict:
             "user": unquote(parsed.username),
             "password": unquote(parsed.password),
             "sslmode": "require",
-            "connect_timeout": 10,
+            "connect_timeout": 5,
         }
 
     except (ValueError, TypeError) as error:

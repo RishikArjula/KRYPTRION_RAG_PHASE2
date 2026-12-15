@@ -1939,7 +1939,7 @@ class GeminiBackupLLM:
         api_key: str | None = None,
         model_name: str | None = None,
         temperature: float | None = None,
-        timeout_ms: int = 30_000,
+        timeout_ms: int = 12_000,
     ) -> None:
         resolved_key = (
             api_key
@@ -2058,6 +2058,8 @@ def get_llm():
             model=settings.GROQ_MODEL,
             api_key=settings.GROQ_API_KEY,
             temperature=settings.LLM_TEMPERATURE,
+            timeout=10.0,
+            max_retries=0,
         )
 
     if settings.LLM_PROVIDER == "xai":

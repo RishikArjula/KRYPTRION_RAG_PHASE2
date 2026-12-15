@@ -2850,3 +2850,101 @@ def test_llm_diagnostic_logging_both_providers_fail_sanitized(monkeypatch, caplo
     assert "fake-gemini-key-secret" not in caplog.text
     assert "SECRET_DOC_BODY" not in caplog.text
     assert "CIA triad" not in caplog.text
+
+
+def test_get_llm_configures_bounded_groq_timeout_and_zero_retries(monkeypatch):
+    monkeypatch.setattr(rag_pipeline.settings, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(rag_pipeline.settings, "GROQ_API_KEY", "test-groq-key")
+    monkeypatch.setattr(rag_pipeline.settings, "GROQ_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setattr(rag_pipeline.settings, "LLM_TEMPERATURE", 0.0)
+
+    llm = rag_pipeline.get_llm()
+    assert llm.request_timeout == 10.0
+    assert llm.max_retries == 0
+
+
+def test_groq_timeout_triggers_single_attempt_and_gemini_fallback(monkeypatch):
+    doc = Document(
+        page_content=(
+            "The CIA triad consists of confidentiality, integrity, and availability. "
+            "Confidentiality limits access to authorized users."
+        ),
+        metadata={
+            "source": "Cybersecurity_Knowledge_Base_RAG_V2.pdf",
+            "page_number": 2,
+            "access_scope": "shared",
+            "allowed_roles": ["soc_analyst", "security_engineer", "it_operations", "super_admin"],
+            "classification_status": "approved",
+            "is_active": True,
+            "similarity_distance": 0.1,
+        },
+    )
+    _setup_backup_test_pipeline(monkeypatch, [doc])
+
+    groq_calls = 0
+    backup_calls = 0
+
+    class _TimeoutGroq:
+        def invoke(self, _messages):
+            nonlocal groq_calls
+            groq_calls += 1
+            raise TimeoutError("Groq timed out")
+
+    class _OkBackup:
+        def invoke(self, _messages):
+            nonlocal backup_calls
+            backup_calls += 1
+            return type("_Resp", (), {"content": "CIA triad covers confidentiality, integrity, availability."})()
+
+    monkeypatch.setattr(rag_pipeline, "get_llm", lambda: _TimeoutGroq())
+    monkeypatch.setattr(rag_pipeline, "get_backup_llm", lambda: _OkBackup())
+
+    res = rag_pipeline.answer_question(
+        question="What are the three parts of the CIA triad?",
+        user_role="soc_analyst",
+        account_status="approved",
+    )
+    assert groq_calls == 1
+    assert backup_calls == 1
+    assert "confidentiality" in res["answer"].lower()
+
+
+def test_gemini_backup_timeout_and_default_timeout_ms(monkeypatch):
+    monkeypatch.setattr(rag_pipeline.settings, "GEMINI_API_KEY", "test-gemini-key")
+    backup = rag_pipeline.get_backup_llm()
+    assert backup.timeout_ms == 12_000
+
+    doc = Document(
+        page_content=(
+            "The CIA triad consists of confidentiality, integrity, and availability."
+        ),
+        metadata={
+            "source": "Cybersecurity_Knowledge_Base_RAG_V2.pdf",
+            "page_number": 2,
+            "access_scope": "shared",
+            "allowed_roles": ["soc_analyst", "security_engineer", "it_operations", "super_admin"],
+            "classification_status": "approved",
+            "is_active": True,
+            "similarity_distance": 0.1,
+        },
+    )
+    _setup_backup_test_pipeline(monkeypatch, [doc])
+
+    class _TimeoutPrimary:
+        def invoke(self, _messages):
+            raise TimeoutError("Groq timed out")
+
+    class _TimeoutBackup:
+        def invoke(self, _messages):
+            raise TimeoutError("Gemini backup timed out")
+
+    monkeypatch.setattr(rag_pipeline, "get_llm", lambda: _TimeoutPrimary())
+    monkeypatch.setattr(rag_pipeline, "get_backup_llm", lambda: _TimeoutBackup())
+
+    with pytest.raises(rag_pipeline.PipelineStageError) as exc_info:
+        rag_pipeline.answer_question(
+            question="What are the three parts of the CIA triad?",
+            user_role="soc_analyst",
+            account_status="approved",
+        )
+    assert exc_info.value.stage == "llm_backup_invoke"
