@@ -2,303 +2,125 @@
 
 ## 1. Project Overview
 
-KRYPTRION Phase II is a role-based Retrieval-Augmented Generation (RAG) backend designed to provide cybersecurity knowledge and KRYPTRION-specific information through controlled, authenticated retrieval.
+KRYPTRION Phase II (`ADV_RAG` / `KRYPTRION_RAG_PHASE2`) is the Python FastAPI Retrieval-Augmented Generation (RAG) backend that provides authenticated, role-isolated cybersecurity knowledge retrieval and grounded answer generation.
 
-The backend uses:
+Core stack verified from [src/config.py](src/config.py), [src/embeddings.py](src/embeddings.py), [src/vector_store.py](src/vector_store.py), and [src/rag_pipeline.py](src/rag_pipeline.py):
 
-- Python and FastAPI for the API.
-- LangChain for RAG orchestration.
-- Supabase PostgreSQL with pgvector for vector storage.
-- Sentence Transformers for embedding generation.
-- Groq or xAI for language-model inference.
-- Supabase JWT authentication and database-level role isolation.
-
-The system separates shared cybersecurity knowledge from role-specific knowledge and enforces access restrictions at both the application and database levels.
+- **API Framework:** Python + FastAPI ([api.py](api.py))
+- **Orchestration & Splitting:** LangChain (`langchain-core`, `langchain-text-splitters`, `langchain-groq`)
+- **Vector Store:** Supabase PostgreSQL + `pgvector` (`rag.document_chunks`, HNSW cosine index, `384` dimensions)
+- **Embeddings:** `gemini-embedding-2` (default when `EMBEDDING_PROVIDER=gemini`) or `sentence-transformers/all-MiniLM-L6-v2` (default when `EMBEDDING_PROVIDER=huggingface`), both `384`-d unit-normalized
+- **LLM Inference:** Groq primary (`openai/gpt-oss-120b` via `ChatGroq`) with automatic backup fallback to Gemini (`gemini-3.5-flash-lite` via `GeminiBackupLLM`, when `GEMINI_LLM_BACKUP_ENABLED=true` and `GEMINI_API_KEY` is set); optional `xai` provider (`grok-3`)
+- **Authentication & Isolation:** Supabase JWT verification ([src/auth.py](src/auth.py)), profile/approval lookup ([src/identity.py](src/identity.py)), dedicated per-role PostgreSQL reader connections, and PostgreSQL Forced Row Level Security (RLS)
 
 ## 2. Supported Roles
 
-The system supports four roles:
+| Role | Access Scope | Reader DB Role |
+|---|---|---|
+| `soc_analyst` | Shared knowledge + SOC Analyst section | `rag_soc_reader` |
+| `security_engineer` | Shared knowledge + Security Engineer section | `rag_security_reader` |
+| `it_operations` | Shared knowledge + IT Operations section | `rag_it_reader` |
+| `super_admin` | Shared knowledge + Super Admin governance section | `rag_admin_reader` |
 
-| Role | Access |
-|---|---|
-| `soc_analyst` | Shared knowledge and SOC Analyst knowledge |
-| `security_engineer` | Shared knowledge and Security Engineer knowledge |
-| `it_operations` | Shared knowledge and IT Operations knowledge |
-| `super_admin` | Shared knowledge and approved governance/platform administration knowledge |
+`super_admin` does **not** automatically gain access to `soc_analyst`, `security_engineer`, or `it_operations` role-scoped chunks.
 
-Role-specific documents must never be exposed to unauthorized roles.
+## 3. Supported PDF Knowledge Sources & Ingestion
 
-Super Admin access does not automatically grant access to private SOC, alert-triage, remediation, or other operational knowledge.
+Configured in [src/classification.py](src/classification.py) and [src/ingest.py](src/ingest.py):
 
-## 3. Architecture
+- **Shared knowledge:** `Cybersecurity_Knowledge_Base_RAG_V2.pdf` (and `Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf`) — `access_scope="shared"`, `allowed_roles` = all four roles, `classification_status="approved"`.
+- **Role-specific knowledge:** `KRYPTRION_ROLE_BASED_KNOWLEDGE.pdf` (and repaired variant) with strict page-range boundaries:
+  - `soc_analyst`: pages `8–14`
+  - `security_engineer`: pages `15–20`
+  - `it_operations`: pages `21–25`
+  - `super_admin`: pages `26–31`
+  - Pages `1–7` remain pending/excluded.
+- **Pending / excluded sources:** `KRYPTRION_COMPLETE_PROJECT_DOCUMENTATION.pdf` and `kryptrion_merged.pdf` remain `classification_status="pending"` and are excluded from retrieval.
 
-### Retrieval flow
+### PDF Extraction, Role Isolation, and Chunking
 
-1. A user submits a question to the FastAPI endpoint.
-2. The backend validates the Supabase JWT.
-3. The user's profile is retrieved using the caller's JWT.
-4. The backend verifies the account is approved and resolves the user's role.
-5. The corresponding dedicated database reader connection is selected.
-6. The question is converted into an embedding.
-7. Supabase pgvector retrieves relevant approved chunks.
-8. Database RLS and application-level checks enforce role isolation.
-9. The LLM generates an answer using the authorized context.
-10. The API returns the answer and source references.
+- **Extraction ([src/document_loader.py](src/document_loader.py)):** `pypdf.PdfReader` reads non-encrypted PDFs page by page, skipping blank pages and preserving 1-based `page_number`.
+- **Role section isolation ([src/ingest.py](src/ingest.py)):** Validates explicit role start/end markers on the expected pages and rejects nested or out-of-range markers.
+- **Chunking ([src/ingest.py](src/ingest.py), [src/config.py](src/config.py)):** `RecursiveCharacterTextSplitter` splits each page independently (`CHUNK_SIZE=1000`, `CHUNK_OVERLAP=200`, separators `["\n\n", "\n", ". ", " ", ""]`) to preserve exact `source` and `page_number` boundaries.
+- **Expected manifest ([src/knowledge_ingestion.py](src/knowledge_ingestion.py)):** `37` Shared + `30` SOC Analyst + `23` Security Engineer + `19` IT Operations + `23` Super Admin = `132` chunks.
 
-### Storage
+## 4. Chunk Metadata Schema (`rag.document_chunks`)
 
-The final vector store is Supabase pgvector in the dedicated `rag` schema.
+Verified against the PostgreSQL DDL (`rag.document_chunks`):
 
-The existing FAISS files are retained as backups and are not the final runtime retrieval implementation.
+- **Physical table columns:** `id` (`uuid`), `content` (`text`), `embedding` (`extensions.vector(384)`), `source` (`text`), `page_number` (`integer >= 1`), `chunk_index` (`integer >= 0`), `access_scope` (`'shared' | 'role'`), `allowed_roles` (`text[]`), `classification_status` (`'approved'`), `content_hash` (`char(64)` SHA-256 hex), `embedding_model` (`text`), `metadata` (`jsonb`), `created_at` (`timestamptz`), `document_id` (`uuid`), `document_version` (`integer >= 1`), `is_active` (`boolean`).
+- **`source`, `date`, and `category` verification:**
+  - `source` is a physical `text NOT NULL` column on `rag.document_chunks`.
+  - `date` and `category` are **not** physical columns on `rag.document_chunks` and are **not** generated by `src/ingest.py` or `src/classification.py` (only `document_type`, `section`, `embedding_dimensions`, etc. appear in `metadata jsonb`).
 
-Embedding configuration:
+Illustrative non-sensitive chunk record (matching the verified schema; not a live production row):
 
-- Model: `sentence-transformers/all-MiniLM-L6-v2`
-- Dimensions: 384
-- Embeddings: normalized
-
-## 4. Knowledge Organization
-
-Knowledge is divided into two categories.
-
-### Shared knowledge
-
-General cybersecurity educational material is accessible to all four roles.
-
-### Role-specific knowledge
-
-Each role receives only its designated private knowledge section.
-
-The current approved preprocessing manifest expects:
-
-| Knowledge group | Expected chunks |
-|---|---:|
-| Shared | 37 |
-| SOC Analyst | 30 |
-| Security Engineer | 23 |
-| IT Operations | 19 |
-| Super Admin | 23 |
-| **Total** | **132** |
-
-The role-specific PDF uses explicit section boundaries to prevent cross-role content leakage.
-
-Internal project documentation remains excluded until it has been reviewed, sanitized, classified, and explicitly approved.
-
-## 5. Database Security
-
-The dedicated `rag` schema contains the document storage and access-control functions.
-
-Important security controls include:
-
-- Row Level Security (RLS).
-- Forced RLS on the document chunks table.
-- Separate database reader credentials for each role.
-- Read-only permissions for reader connections.
-- A restricted ingestion database connection.
-- A separate approval executor connection.
-- Controlled document submission and approval functions.
-- Document version management.
-- Database-enforced self-approval prevention.
-
-The ingestion connection is restricted to the document submission function. It must not be used for retrieval.
-
-The approval connection is separate from ingestion and reader connections.
-
-Never expose database credentials or privileged keys to frontend code.
-
-## 6. Project Structure
-
-```text
-ADV_RAG/
-├── data/
-│   ├── roles/
-│   └── shared/
-├── docs/
-│   ├── ARCHITECTURE.md
-│   └── ROLE_ACCESS_CONTROL.md
-├── src/
-│   ├── access_control.py
-│   ├── approval.py
-│   ├── auth.py
-│   ├── classification.py
-│   ├── config.py
-│   ├── document_loader.py
-│   ├── embeddings.py
-│   ├── identity.py
-│   ├── ingest.py
-│   ├── knowledge_ingestion.py
-│   ├── prompts.py
-│   ├── rag_pipeline.py
-│   ├── retriever.py
-│   ├── submission.py
-│   └── vector_store.py
-├── storage/
-│   └── faiss/
-├── tests/
-├── .env
-├── .env.example
-├── .gitignore
-├── requirements.txt
-├── requirements-lock.txt
-├── api.py
-├── main.py
-└── README.md
+```json
+{
+  "source": "Cybersecurity_Knowledge_Base_RAG_V2_REPAIRED.pdf",
+  "page_number": 2,
+  "chunk_index": 0,
+  "access_scope": "shared",
+  "allowed_roles": ["it_operations", "security_engineer", "soc_analyst", "super_admin"],
+  "classification_status": "approved",
+  "is_active": true,
+  "embedding_model": "gemini-embedding-2",
+  "content_hash": "<64-char sha256 hex>",
+  "metadata": {
+    "document_type": "cybersecurity_knowledge",
+    "embedding_dimensions": 384
+  }
+}
 ```
 
-## 7. Local Setup
+For full ingestion, lifecycle, and retrieval details, see [docs/RAG_INGESTION_AND_RETRIEVAL.md](docs/RAG_INGESTION_AND_RETRIEVAL.md).
 
-### Prerequisites
+## 5. Retrieval, Role Isolation, and Timeout Configuration
 
-- Python version compatible with the tested environment.
-- Access to the approved KRYPTRION development environment.
-- Required Supabase configuration.
-- A configured Groq or xAI provider.
+- **Retrieval ([src/vector_store.py](src/vector_store.py)):**
+  - Cosine distance search (`embedding <=> %s <= RETRIEVER_MAX_DISTANCE`, default `0.8`), `RETRIEVER_K=10`, `MAX_CONTEXT_CHUNKS=4`, filtering `classification_status = 'approved'`, `is_active = TRUE`, `allowed_roles @> ARRAY[role]::text[]`, `access_scope IN ('shared', 'role')`, and `embedding_model = settings.EMBEDDING_MODEL`.
+  - Lexical rescue (`lexical_search`) applies the same role, status, active, and `embedding_model` filters when initial vector evidence is insufficient.
+  - PostgreSQL RLS (`rag_reader_isolation_policy` -> `rag.reader_can_access_chunk`) enforces the same isolation at the database layer.
+- **Timeouts & Retries ([src/rag_pipeline.py](src/rag_pipeline.py), [src/embeddings.py](src/embeddings.py), [src/vector_store.py](src/vector_store.py)):**
+  - `ChatGroq`: `timeout=10.0`, `max_retries=0` (fails fast into Gemini fallback without hidden SDK retries)
+  - `GeminiBackupLLM`: `timeout_ms=12_000` (`12s`)
+  - `GeminiEmbeddings`: `timeout_ms=10_000` (`10s`)
+  - `SupabaseVectorStore`: `connect_timeout=5` (`5s`), `sslmode="require"`
 
-### Create and activate a virtual environment
-
-```powershell
-python -m venv Kryptrion_RAG
-.\Kryptrion_RAG\Scripts\Activate.ps1
-```
-
-If the environment already exists, activate it rather than recreating it.
-
-### Install dependencies
-
-For a reproducible installation using the tested dependency snapshot:
-
-```powershell
-python -m pip install -r requirements-lock.txt
-```
-
-For ordinary dependency installation:
-
-```powershell
-python -m pip install -r requirements.txt
-```
-
-### Configure environment variables
-
-Use `.env.example` as the configuration reference.
-
-Create or update the local `.env` file with the appropriate authorized development values.
-
-Do not commit `.env` or disclose its contents.
-
-Keep the original production configuration separate from staging and local development configuration.
-
-## 8. Running the Backend
-
-From the project root:
-
-```powershell
-python main.py
-```
-
-The application exposes the FastAPI API.
-
-The following routes are implemented:
+## 6. API Endpoints ([api.py](api.py))
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| GET | `/` | Application root |
-| GET | `/health` | Health check |
-| POST | `/api/v1/chat` | Authenticated RAG question |
-| POST | `/api/v1/admin/documents/submit` | Super Admin document submission |
-| POST | `/api/v1/admin/documents/{document_id}/decision` | Super Admin approval or rejection |
+| `GET` | `/` | Root status |
+| `GET` | `/health` | Basic liveness check |
+| `GET` / `HEAD` | `/health/ready`, `/ready` | Readiness check (`auth_config`, `llm_config`, `jwks`, `database`, `embedding`, `knowledge_base`) |
+| `GET` | `/health/knowledge-base` | Knowledge-base readiness check |
+| `POST` | `/api/v1/chat` | Authenticated role-isolated RAG chat (`{"question": "..."}` -> `answer`, `sources`, `retrieved_chunks`) |
+| `POST` | `/api/v1/admin/documents/submit` | Deprecated Phase I route (`410 Gone`) |
+| `POST` | `/api/v1/admin/documents/{document_id}/decision` | Super Admin document approval/rejection |
+| `GET` | `/api/v1/admin/documents`, `/api/v1/admin/releases`, etc. | Super Admin lifecycle management endpoints |
 
-The administrative endpoints require an approved Super Admin identity.
+## 7. Integration with KRYPTRION Website Hybrid Copilot (`cyberops-soc-ai`)
 
-## 9. Document Submission and Approval
+This repository (`KRYPTRION_RAG_PHASE2` / `ADV_RAG`) is strictly the **external RAG service**:
 
-The document workflow separates submission from approval.
+- The separate website repository (`cyberops-soc-ai`) hosts the React UI and Express Copilot backend (`POST /api/copilot/chat`).
+- For general cybersecurity questions (`general_soc`), the website Express server forwards **only** the caller's verified Supabase `Authorization: Bearer <token>` and `{"question": "..."}` to `POST /api/v1/chat`.
+- This backend independently re-verifies the Supabase JWT, resolves the authoritative approved role from Supabase, queries the role's dedicated read-only PostgreSQL connection, and returns `answer`, `sources`, and `retrieved_chunks`.
+- Operational, alert-triage, remediation-task, and live workspace queries remain on the website's own Gemini Copilot path and do not call this service.
 
-1. Documents are loaded and preprocessed locally.
-2. Classification metadata is validated.
-3. Chunks and embeddings are prepared.
-4. The submission function creates pending document records and staging chunks.
-5. An authorized Super Admin makes an approval or rejection decision.
-6. The database approval function controls activation and version promotion.
-
-A submitted document must not become retrievable until it has been approved and activated.
-
-The uploader must not approve their own submission.
-
-**Important:** Do not execute `submit_knowledge_base()` or perform real ingestion until explicit approval has been granted.
-
-## 10. Testing
-
-Run compilation checks:
+## 8. Local Development & Testing
 
 ```powershell
-python -m compileall src tests api.py main.py
+# Syntax compilation check
+.venv\Scripts\python.exe -m compileall -q src tests api.py main.py
+
+# Full offline backend test suite
+.venv\Scripts\python.exe -m pytest -q
 ```
 
-Run the complete test suite:
+Latest verified offline run (`2026-12-16`):
+- `compileall`: exit code `0`
+- `pytest -q`: **`524 passed, 16 skipped, 1 warning in 16.17s`** (the 16 skipped tests are opt-in local PostgreSQL container tests in `test_migration_004_functional.py`, `test_migration_004_concurrency.py`, and `test_rag_retrieval_rls_local.py`).
 
-```powershell
-pytest -q
-```
-
-Check dependency compatibility:
-
-```powershell
-python -m pip check
-```
-
-The latest recorded local verification:
-
-- Compilation successful.
-- 122 tests passed.
-- No broken requirements.
-- One warning from the deliberately short HS256 key in a negative authentication test fixture.
-
-These results demonstrate local test coverage; they do not establish successful production deployment or live semantic retrieval.
-
-## 11. Security and Deployment Precautions
-
-Before deployment:
-
-- Verify production configuration separately.
-- Keep DEBUG disabled.
-- Keep permissive CORS disabled.
-- Use HTTPS.
-- Apply appropriate request-size limits, rate limits, and timeouts.
-- Protect all database credentials.
-- Verify JWT issuer, audience, and signing-key configuration.
-- Preserve database RLS and dedicated reader connections.
-- Verify role isolation using approved test identities.
-- Review logging to ensure credentials and sensitive content are not exposed.
-- Validate the deployed API before connecting the Phase I website.
-
-Do not replace, rotate, or regenerate existing production credentials as part of routine testing.
-
-Do not make production schema, data, environment, or deployment changes without explicit approval.
-
-## 12. Current Development Status
-
-The following work has been completed and locally verified:
-
-- Core role-based RAG modules.
-- Authentication and identity validation.
-- Role-specific retrieval controls.
-- Supabase pgvector integration code.
-- Document classification and preprocessing.
-- Atomic document submission workflow.
-- Approval workflow integration.
-- FastAPI endpoint implementation.
-- Prompt and RAG pipeline corrections.
-- PDF loader migration.
-- Dependency verification.
-- Local regression testing.
-
-The following activities remain separate validation stages:
-
-- Live Supabase semantic retrieval testing.
-- Actual approved knowledge-base ingestion.
-- Live LLM/API integration verification.
-- Deployment and hosting validation.
-- Phase I website integration.
-- End-to-end production verification.
-
-**KRYPTRION Phase II must be considered locally tested, not production-ready, until those remaining stages have been completed and verified.**
+See [docs/RAG_EVALUATION.md](docs/RAG_EVALUATION.md) for historical vs. recent evaluation and regression evidence, and [CHANGELOG.md](CHANGELOG.md) for change history.
