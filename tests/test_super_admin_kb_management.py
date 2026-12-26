@@ -354,3 +354,91 @@ def test_migration_005_null_safety_and_published_active_edge_cases():
     assert "AND EXISTS (" in sql
     assert "WHERE c.document_id = r.id" in sql
     assert "AND c.is_active = TRUE" in sql
+
+
+def test_migration_005_missing_table_guard_and_deterministic_audit_order():
+    sql = Path("migrations/005_admin_kb_management_reads.sql").read_text(encoding="utf-8")
+    assert "IF (v_tables->>'document_chunks')::boolean THEN" in sql
+    assert "IF (v_tables->>'document_lifecycle_audit')::boolean THEN" in sql
+    assert "ORDER BY ev.created_at DESC, ev.id DESC" in sql
+    assert "ORDER BY a.created_at DESC, a.id DESC" in sql
+
+
+def test_admin_document_health_returns_safe_degraded_when_tables_missing(monkeypatch):
+    _mock_auth(monkeypatch)
+    monkeypatch.setattr(
+        api,
+        "_evaluate_readiness",
+        lambda: (True, {"database": "ok", "embedding": "ok"}),
+    )
+    monkeypatch.setattr(
+        api,
+        "get_kb_detailed_health",
+        lambda **_kw: {
+            "tables_ready": False,
+            "required_tables": {
+                "document_registry": True,
+                "document_staging": True,
+                "document_chunks": False,
+                "document_approvals": True,
+                "document_lifecycle_audit": False,
+                "document_releases": True,
+                "document_release_items": True,
+            },
+            "total_active_chunks": 0,
+            "matching_model_chunks": 0,
+            "active_chunks_by_category": {
+                "shared": 0,
+                "soc_analyst": 0,
+                "security_engineer": 0,
+                "it_operations": 0,
+                "super_admin": 0,
+            },
+            "embedding_model_consistent": True,
+            "vector_dimensions_consistent": True,
+            "recent_ingestion_failures": {"last_24h": 0, "last_7d": 0},
+            "content_ready": False,
+        },
+    )
+
+    client = TestClient(api.app)
+    resp = client.get(
+        "/api/v1/admin/documents/health",
+        headers={"Authorization": "Bearer valid-jwt"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "degraded"
+    assert body["content_health"]["tables_ready"] is False
+    assert body["content_health"]["content_ready"] is False
+    assert "42P01" not in resp.text
+
+
+def test_admin_document_audit_preserves_deterministic_tie_breaker_order(monkeypatch):
+    _mock_auth(monkeypatch)
+    same_ts = "2026-12-26T10:00:00Z"
+    ev_b = str(uuid.UUID("ffffffff-0000-4000-8000-000000000002"))
+    ev_a = str(uuid.UUID("11111111-0000-4000-8000-000000000001"))
+
+    monkeypatch.setattr(
+        api,
+        "get_document_audit_paginated",
+        lambda **_kw: {
+            "events": [
+                {"id": ev_b, "action": "published", "created_at": same_ts, "source": "a.pdf"},
+                {"id": ev_a, "action": "validated", "created_at": same_ts, "source": "a.pdf"},
+            ],
+            "total_count": 2,
+            "limit": 2,
+            "offset": 0,
+        },
+    )
+
+    client = TestClient(api.app)
+    resp = client.get(
+        "/api/v1/admin/documents/audit?limit=2&offset=0",
+        headers={"Authorization": "Bearer valid-jwt"},
+    )
+    assert resp.status_code == 200
+    ids = [ev["id"] for ev in resp.json()["events"]]
+    assert ids == [ev_b, ev_a]

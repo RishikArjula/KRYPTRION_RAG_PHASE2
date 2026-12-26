@@ -241,7 +241,7 @@ BEGIN
                 'release_id', ev.release_id,
                 'created_at', ev.created_at
             )
-            ORDER BY ev.created_at DESC
+            ORDER BY ev.created_at DESC, ev.id DESC
         ),
         '[]'::jsonb
     )
@@ -262,7 +262,7 @@ BEGIN
             ON r.id = a.document_id
         WHERE (p_action IS NULL OR a.action = p_action)
           AND (p_document_id IS NULL OR a.document_id = p_document_id)
-        ORDER BY a.created_at DESC
+        ORDER BY a.created_at DESC, a.id DESC
         LIMIT p_limit
         OFFSET p_offset
     ) ev;
@@ -438,60 +438,64 @@ BEGIN
         AND (v_tables->>'document_release_items')::boolean
     );
 
-    SELECT
-        COUNT(*)::integer,
-        COUNT(*) FILTER (WHERE NOT (embedding_model IS DISTINCT FROM p_expected_model))::integer,
-        COUNT(*) FILTER (WHERE access_scope = 'shared')::integer,
-        COUNT(*) FILTER (WHERE access_scope = 'role' AND allowed_roles = ARRAY['soc_analyst'])::integer,
-        COUNT(*) FILTER (WHERE access_scope = 'role' AND allowed_roles = ARRAY['security_engineer'])::integer,
-        COUNT(*) FILTER (WHERE access_scope = 'role' AND allowed_roles = ARRAY['it_operations'])::integer,
-        COUNT(*) FILTER (WHERE access_scope = 'role' AND allowed_roles = ARRAY['super_admin'])::integer
-    INTO
-        v_total_active_chunks,
-        v_matching_model_chunks,
-        v_chunks_shared,
-        v_chunks_soc,
-        v_chunks_sec,
-        v_chunks_it,
-        v_chunks_admin
-    FROM rag.document_chunks
-    WHERE classification_status = 'approved'
-      AND is_active = TRUE;
-
-    SELECT EXISTS (
-        SELECT 1
+    IF (v_tables->>'document_chunks')::boolean THEN
+        SELECT
+            COUNT(*)::integer,
+            COUNT(*) FILTER (WHERE NOT (embedding_model IS DISTINCT FROM p_expected_model))::integer,
+            COUNT(*) FILTER (WHERE access_scope = 'shared')::integer,
+            COUNT(*) FILTER (WHERE access_scope = 'role' AND allowed_roles = ARRAY['soc_analyst'])::integer,
+            COUNT(*) FILTER (WHERE access_scope = 'role' AND allowed_roles = ARRAY['security_engineer'])::integer,
+            COUNT(*) FILTER (WHERE access_scope = 'role' AND allowed_roles = ARRAY['it_operations'])::integer,
+            COUNT(*) FILTER (WHERE access_scope = 'role' AND allowed_roles = ARRAY['super_admin'])::integer
+        INTO
+            v_total_active_chunks,
+            v_matching_model_chunks,
+            v_chunks_shared,
+            v_chunks_soc,
+            v_chunks_sec,
+            v_chunks_it,
+            v_chunks_admin
         FROM rag.document_chunks
         WHERE classification_status = 'approved'
-          AND is_active = TRUE
-          AND embedding_model IS DISTINCT FROM p_expected_model
-    )
-    INTO v_model_mismatch_exists;
+          AND is_active = TRUE;
 
-    SELECT EXISTS (
-        SELECT 1
-        FROM rag.document_chunks
-        WHERE classification_status = 'approved'
-          AND is_active = TRUE
-          AND (
-              embedding IS NULL
-              OR extensions.vector_dims(embedding) IS DISTINCT FROM p_expected_dims
-          )
-    )
-    INTO v_dim_mismatch_exists;
+        SELECT EXISTS (
+            SELECT 1
+            FROM rag.document_chunks
+            WHERE classification_status = 'approved'
+              AND is_active = TRUE
+              AND embedding_model IS DISTINCT FROM p_expected_model
+        )
+        INTO v_model_mismatch_exists;
 
-    SELECT
-        COUNT(*) FILTER (
-            WHERE action IN ('validation_failed', 'release_failed')
-              AND created_at >= now() - interval '24 hours'
-        )::integer,
-        COUNT(*) FILTER (
-            WHERE action IN ('validation_failed', 'release_failed')
-              AND created_at >= now() - interval '7 days'
-        )::integer
-    INTO
-        v_recent_failures_24h,
-        v_recent_failures_7d
-    FROM rag.document_lifecycle_audit;
+        SELECT EXISTS (
+            SELECT 1
+            FROM rag.document_chunks
+            WHERE classification_status = 'approved'
+              AND is_active = TRUE
+              AND (
+                  embedding IS NULL
+                  OR extensions.vector_dims(embedding) IS DISTINCT FROM p_expected_dims
+              )
+        )
+        INTO v_dim_mismatch_exists;
+    END IF;
+
+    IF (v_tables->>'document_lifecycle_audit')::boolean THEN
+        SELECT
+            COUNT(*) FILTER (
+                WHERE action IN ('validation_failed', 'release_failed')
+                  AND created_at >= now() - interval '24 hours'
+            )::integer,
+            COUNT(*) FILTER (
+                WHERE action IN ('validation_failed', 'release_failed')
+                  AND created_at >= now() - interval '7 days'
+            )::integer
+        INTO
+            v_recent_failures_24h,
+            v_recent_failures_7d
+        FROM rag.document_lifecycle_audit;
+    END IF;
 
     v_content_ready := (
         v_all_tables_ready
