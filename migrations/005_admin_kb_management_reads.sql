@@ -311,16 +311,24 @@ BEGIN
 
     SELECT
         COUNT(*)::integer,
-        COUNT(*) FILTER (WHERE status IN ('published', 'approved'))::integer,
-        COUNT(*) FILTER (WHERE status IN ('draft', 'pending'))::integer,
-        COUNT(*) FILTER (WHERE status = 'validated')::integer,
-        COUNT(*) FILTER (WHERE status = 'superseded')::integer,
-        MAX(published_at) FILTER (WHERE status IN ('published', 'approved')),
-        COUNT(*) FILTER (WHERE access_scope = 'shared')::integer,
-        COUNT(*) FILTER (WHERE access_scope = 'role' AND allowed_roles = ARRAY['soc_analyst'])::integer,
-        COUNT(*) FILTER (WHERE access_scope = 'role' AND allowed_roles = ARRAY['security_engineer'])::integer,
-        COUNT(*) FILTER (WHERE access_scope = 'role' AND allowed_roles = ARRAY['it_operations'])::integer,
-        COUNT(*) FILTER (WHERE access_scope = 'role' AND allowed_roles = ARRAY['super_admin'])::integer
+        COUNT(*) FILTER (
+            WHERE r.status IN ('published', 'approved')
+              AND EXISTS (
+                  SELECT 1
+                  FROM rag.document_chunks c
+                  WHERE c.document_id = r.id
+                    AND c.is_active = TRUE
+              )
+        )::integer,
+        COUNT(*) FILTER (WHERE r.status IN ('draft', 'pending'))::integer,
+        COUNT(*) FILTER (WHERE r.status = 'validated')::integer,
+        COUNT(*) FILTER (WHERE r.status = 'superseded')::integer,
+        MAX(r.published_at) FILTER (WHERE r.status IN ('published', 'approved')),
+        COUNT(*) FILTER (WHERE r.access_scope = 'shared')::integer,
+        COUNT(*) FILTER (WHERE r.access_scope = 'role' AND r.allowed_roles = ARRAY['soc_analyst'])::integer,
+        COUNT(*) FILTER (WHERE r.access_scope = 'role' AND r.allowed_roles = ARRAY['security_engineer'])::integer,
+        COUNT(*) FILTER (WHERE r.access_scope = 'role' AND r.allowed_roles = ARRAY['it_operations'])::integer,
+        COUNT(*) FILTER (WHERE r.access_scope = 'role' AND r.allowed_roles = ARRAY['super_admin'])::integer
     INTO
         v_total_documents,
         v_published_active_documents,
@@ -333,7 +341,7 @@ BEGIN
         v_cat_sec,
         v_cat_it,
         v_cat_admin
-    FROM rag.document_registry;
+    FROM rag.document_registry r;
 
     SELECT
         COUNT(*) FILTER (WHERE action = 'validation_failed')::integer,
@@ -432,7 +440,7 @@ BEGIN
 
     SELECT
         COUNT(*)::integer,
-        COUNT(*) FILTER (WHERE embedding_model = p_expected_model)::integer,
+        COUNT(*) FILTER (WHERE NOT (embedding_model IS DISTINCT FROM p_expected_model))::integer,
         COUNT(*) FILTER (WHERE access_scope = 'shared')::integer,
         COUNT(*) FILTER (WHERE access_scope = 'role' AND allowed_roles = ARRAY['soc_analyst'])::integer,
         COUNT(*) FILTER (WHERE access_scope = 'role' AND allowed_roles = ARRAY['security_engineer'])::integer,
@@ -455,7 +463,7 @@ BEGIN
         FROM rag.document_chunks
         WHERE classification_status = 'approved'
           AND is_active = TRUE
-          AND embedding_model <> p_expected_model
+          AND embedding_model IS DISTINCT FROM p_expected_model
     )
     INTO v_model_mismatch_exists;
 
@@ -464,7 +472,10 @@ BEGIN
         FROM rag.document_chunks
         WHERE classification_status = 'approved'
           AND is_active = TRUE
-          AND extensions.vector_dims(embedding) <> p_expected_dims
+          AND (
+              embedding IS NULL
+              OR extensions.vector_dims(embedding) IS DISTINCT FROM p_expected_dims
+          )
     )
     INTO v_dim_mismatch_exists;
 

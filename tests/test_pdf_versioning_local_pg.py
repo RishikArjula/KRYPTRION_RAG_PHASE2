@@ -105,6 +105,14 @@ def local_versioning_env(monkeypatch):
             with psycopg.connect(admin_dsn, autocommit=True) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
+                        "DELETE FROM rag.document_approvals WHERE document_id = ANY(%s::uuid[])",
+                        (created_doc_ids,),
+                    )
+                    cur.execute(
+                        "DELETE FROM rag.document_release_items WHERE document_id = ANY(%s::uuid[])",
+                        (created_doc_ids,),
+                    )
+                    cur.execute(
                         "DELETE FROM rag.document_chunks WHERE document_id = ANY(%s::uuid[])",
                         (created_doc_ids,),
                     )
@@ -199,6 +207,19 @@ def test_pdf_versioning_duplicate_failed_update_and_role_isolation(local_version
             chunks=v1_prep["chunks"],
         )
 
+    with psycopg.connect(env["admin_dsn"], autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM rag.document_registry WHERE source = %s",
+                (soc_source,),
+            )
+            assert cur.fetchone()[0] == 1
+            cur.execute(
+                "SELECT count(*) FROM rag.document_chunks WHERE source = %s",
+                (soc_source,),
+            )
+            assert cur.fetchone()[0] == 1
+
     # 4. Same filename with different content -> v2 supersedes v1 only; unrelated stays active
     v2_prep = pdf_upload.prepare_single_pdf_submission(
         filename=soc_source,
@@ -223,9 +244,9 @@ def test_pdf_versioning_duplicate_failed_update_and_role_isolation(local_version
     assert pub_v2["status"] == "published"
     assert pub_v2["previous_versions_superseded"] == 1
 
-    # 5. Failed v3 staging preserves v2 active
+    # 5. Failed v3 staging preserves v2 active and creates no v3 registry record
     bad_chunks = [{**v2_prep["chunks"][0], "embedding_model": "unsupported-model"}]
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError, match="unexpected model"):
         submission.stage_pdf_draft(
             source=soc_source,
             document_type=v2_prep["document_type"],
@@ -242,8 +263,8 @@ def test_pdf_versioning_duplicate_failed_update_and_role_isolation(local_version
     with psycopg.connect(env["admin_dsn"], autocommit=True) as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT document_version, status FROM rag.document_registry WHERE id = ANY(%s::uuid[]) ORDER BY document_version",
-                ([v1_staged["document_id"], v2_staged["document_id"]],),
+                "SELECT document_version, status FROM rag.document_registry WHERE source = %s ORDER BY document_version",
+                (soc_source,),
             )
             assert cur.fetchall() == [(1, "superseded"), (2, "published")]
 

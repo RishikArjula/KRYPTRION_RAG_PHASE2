@@ -342,3 +342,15 @@ def test_migration_005_security_and_grants_static_check():
     assert "GRANT EXECUTE ON FUNCTION rag.admin_kb_summary()\n    TO rag_approval_executor;" in sql
     assert "GRANT EXECUTE ON FUNCTION rag.admin_kb_detailed_health(text, integer)\n    TO rag_approval_executor;" in sql
     assert "GRANT EXECUTE ON" in sql and "authenticated" not in sql.split("GRANT EXECUTE ON", 1)[1]
+
+
+def test_migration_005_null_safety_and_published_active_edge_cases():
+    sql = Path("migrations/005_admin_kb_management_reads.sql").read_text(encoding="utf-8")
+    assert "embedding_model IS DISTINCT FROM p_expected_model" in sql
+    assert "NOT (embedding_model IS DISTINCT FROM p_expected_model)" in sql
+    assert "embedding IS NULL" in sql
+    assert "extensions.vector_dims(embedding) IS DISTINCT FROM p_expected_dims" in sql
+    assert "WHERE r.status IN ('published', 'approved')" in sql
+    assert "AND EXISTS (" in sql
+    assert "WHERE c.document_id = r.id" in sql
+    assert "AND c.is_active = TRUE" in sql
