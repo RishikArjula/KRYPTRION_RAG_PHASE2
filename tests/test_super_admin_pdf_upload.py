@@ -287,4 +287,3 @@ def test_check_duplicate_document_passes_embedding_model_to_rpc(monkeypatch):
     )
     assert len(captured) == 1
     assert captured[0][1] == ("a" * 64, "b" * 64, "doc.pdf", "gemini-embedding-2")
-
