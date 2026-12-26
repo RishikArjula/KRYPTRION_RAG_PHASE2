@@ -445,3 +445,166 @@ def get_release(release_id: str) -> dict:
         (normalized_release_id,),
         invalid_message="The release detail response is invalid.",
     )
+
+
+_VALID_DOCUMENT_STATUSES = frozenset(
+    {
+        "pending",
+        "draft",
+        "validated",
+        "published",
+        "approved",
+        "rejected",
+        "superseded",
+        "retired",
+        "archived",
+        "deactivated",
+    }
+)
+
+_VALID_GROUP_KEYS = frozenset(
+    {
+        "shared",
+        "soc_analyst",
+        "security_engineer",
+        "it_operations",
+        "super_admin",
+    }
+)
+
+_VALID_AUDIT_ACTIONS = frozenset(
+    {
+        "submitted",
+        "drafted",
+        "validated",
+        "validation_failed",
+        "published",
+        "approved",
+        "rejected",
+        "superseded",
+        "deactivated",
+        "archived",
+        "restored",
+        "release_created",
+        "release_validated",
+        "release_published",
+        "release_failed",
+    }
+)
+
+
+def list_documents_paginated(
+    *,
+    limit: int = 50,
+    offset: int = 0,
+    status: str | None = None,
+    group_key: str | None = None,
+) -> dict:
+    """Return paginated document registry metadata, active state, and chunk counts."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 200:
+        raise ValueError("Document listing limit must be between 1 and 200.")
+
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("Document listing offset must be a non-negative integer.")
+
+    normalized_status: str | None = None
+    if status is not None:
+        normalized_status = str(status).strip()
+        if normalized_status not in _VALID_DOCUMENT_STATUSES:
+            raise ValueError("Invalid document status filter.")
+
+    normalized_group: str | None = None
+    if group_key is not None:
+        normalized_group = str(group_key).strip()
+        if normalized_group not in _VALID_GROUP_KEYS:
+            raise ValueError("Invalid document group_key filter.")
+
+    return _call_lifecycle_dict_rpc(
+        """
+        SELECT rag.admin_list_documents_paginated(
+            %s::integer,
+            %s::integer,
+            %s::text,
+            %s::text
+        )
+        """,
+        (limit, offset, normalized_status, normalized_group),
+        invalid_message="The paginated document listing response is invalid.",
+    )
+
+
+def get_document_audit_paginated(
+    *,
+    limit: int = 100,
+    offset: int = 0,
+    action: str | None = None,
+    document_id: str | None = None,
+) -> dict:
+    """Return paginated lifecycle audit events enriched with source filenames."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 500:
+        raise ValueError("Audit limit must be between 1 and 500.")
+
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("Audit offset must be a non-negative integer.")
+
+    normalized_action: str | None = None
+    if action is not None:
+        normalized_action = str(action).strip()
+        if normalized_action not in _VALID_AUDIT_ACTIONS:
+            raise ValueError("Invalid audit action filter.")
+
+    normalized_doc_id = (
+        _validate_uuid(document_id, "document ID")
+        if document_id is not None
+        else None
+    )
+
+    return _call_lifecycle_dict_rpc(
+        """
+        SELECT rag.admin_document_audit_paginated(
+            %s::integer,
+            %s::integer,
+            %s::text,
+            %s::uuid
+        )
+        """,
+        (limit, offset, normalized_action, normalized_doc_id),
+        invalid_message="The paginated document audit response is invalid.",
+    )
+
+
+def get_kb_summary() -> dict:
+    """Return aggregate knowledge-base document counts and failure metrics."""
+    return _call_lifecycle_dict_rpc(
+        "SELECT rag.admin_kb_summary()",
+        (),
+        invalid_message="The knowledge-base summary response is invalid.",
+    )
+
+
+def get_kb_detailed_health(
+    *,
+    expected_model: str,
+    expected_dimensions: int = 384,
+) -> dict:
+    """Return bounded knowledge-base content health and table availability diagnostics."""
+    if not isinstance(expected_model, str) or not expected_model.strip():
+        raise ValueError("Expected embedding model is required.")
+
+    if (
+        isinstance(expected_dimensions, bool)
+        or not isinstance(expected_dimensions, int)
+        or expected_dimensions <= 0
+    ):
+        raise ValueError("Expected embedding dimensions must be a positive integer.")
+
+    return _call_lifecycle_dict_rpc(
+        """
+        SELECT rag.admin_kb_detailed_health(
+            %s::text,
+            %s::integer
+        )
+        """,
+        (expected_model.strip(), expected_dimensions),
+        invalid_message="The knowledge-base health response is invalid.",
+    )

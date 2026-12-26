@@ -42,9 +42,13 @@ from src.document_lifecycle import (
     LifecycleStateError,
     deactivate_document,
     get_document_audit,
+    get_document_audit_paginated,
     get_document_versions,
+    get_kb_detailed_health,
+    get_kb_summary,
     get_release,
     list_documents,
+    list_documents_paginated,
     list_releases,
     publish_document,
     publish_release,
@@ -762,6 +766,7 @@ def _check_upload_duplicates(prepared_items: list[dict]) -> None:
             file_sha256=item["file_sha256"],
             content_hash=item["content_hash"],
             source=item["source"],
+            embedding_model=settings.EMBEDDING_MODEL,
         )
         if duplicate.get("duplicate") is True:
             raise DuplicateDocumentError(
@@ -1083,13 +1088,30 @@ def decide_document(
 
 @app.get("/api/v1/admin/documents")
 def admin_list_documents(
+    limit: int | None = None,
+    offset: int | None = None,
+    status: str | None = None,
+    group_key: str | None = None,
     identity: dict = Depends(enforce_admin_rate_limit),
 ):
     _require_super_admin(identity)
 
     try:
-        return {"documents": list_documents()}
-    except DocumentLifecycleError as error:
+        if (
+            limit is None
+            and offset is None
+            and status is None
+            and group_key is None
+        ):
+            return {"documents": list_documents()}
+
+        return list_documents_paginated(
+            limit=50 if limit is None else limit,
+            offset=0 if offset is None else offset,
+            status=status,
+            group_key=group_key,
+        )
+    except (ValueError, DocumentLifecycleError) as error:
         raise _lifecycle_error_response(error) from error
     except Exception as error:
         logger.error(
@@ -1105,17 +1127,87 @@ def admin_list_documents(
 @app.get("/api/v1/admin/documents/audit")
 def admin_document_audit(
     limit: int = 100,
+    offset: int | None = None,
+    action: str | None = None,
+    document_id: UUID | None = None,
     identity: dict = Depends(enforce_admin_rate_limit),
 ):
     _require_super_admin(identity)
 
     try:
-        return {"events": get_document_audit(limit=limit)}
+        if offset is None and action is None and document_id is None:
+            return {"events": get_document_audit(limit=limit)}
+
+        return get_document_audit_paginated(
+            limit=limit,
+            offset=0 if offset is None else offset,
+            action=action,
+            document_id=str(document_id) if document_id is not None else None,
+        )
     except (ValueError, DocumentLifecycleError) as error:
         raise _lifecycle_error_response(error) from error
     except Exception as error:
         logger.error(
             "Unexpected document audit failure: %s",
+            type(error).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected error occurred.",
+        ) from error
+
+
+@app.get("/api/v1/admin/documents/summary")
+def admin_document_summary(
+    identity: dict = Depends(enforce_admin_rate_limit),
+):
+    _require_super_admin(identity)
+
+    try:
+        return get_kb_summary()
+    except (ValueError, DocumentLifecycleError) as error:
+        raise _lifecycle_error_response(error) from error
+    except Exception as error:
+        logger.error(
+            "Unexpected document summary failure: %s",
+            type(error).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected error occurred.",
+        ) from error
+
+
+@app.get("/api/v1/admin/documents/health")
+def admin_document_health(
+    identity: dict = Depends(enforce_admin_rate_limit),
+):
+    _require_super_admin(identity)
+
+    try:
+        infra_ready, infra_checks = _evaluate_readiness()
+        content_health = get_kb_detailed_health(
+            expected_model=settings.EMBEDDING_MODEL,
+            expected_dimensions=settings.EMBEDDING_DIMENSIONS,
+        )
+        content_ready = bool(content_health.get("content_ready"))
+        return {
+            "status": "healthy" if (infra_ready and content_ready) else "degraded",
+            "infrastructure": {
+                "ready": infra_ready,
+                "checks": infra_checks,
+            },
+            "content_health": {
+                "embedding_model": settings.EMBEDDING_MODEL,
+                "embedding_dimensions": settings.EMBEDDING_DIMENSIONS,
+                **content_health,
+            },
+        }
+    except (ValueError, DocumentLifecycleError) as error:
+        raise _lifecycle_error_response(error) from error
+    except Exception as error:
+        logger.error(
+            "Unexpected document health failure: %s",
             type(error).__name__,
         )
         raise HTTPException(
