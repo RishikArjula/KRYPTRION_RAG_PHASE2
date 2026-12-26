@@ -913,15 +913,40 @@ def check_duplicate_document(
     file_sha256: str | None = None,
     content_hash: str | None = None,
     source: str | None = None,
+    embedding_model: str | None = None,
 ) -> dict:
     """Check whether a PDF file SHA-256 or content hash already exists in RAG staging/registry."""
     normalized_file_sha = _validate_sha256_or_none(file_sha256, "File SHA-256")
     normalized_content_sha = _validate_sha256_or_none(content_hash, "Content SHA-256")
     normalized_source = source.strip() if isinstance(source, str) and source.strip() else None
+    normalized_model = (
+        embedding_model.strip()
+        if isinstance(embedding_model, str) and embedding_model.strip()
+        else None
+    )
 
     if normalized_file_sha is None and normalized_content_sha is None:
         raise ValueError(
             "At least one of file_sha256 or content_hash is required."
+        )
+
+    if normalized_model is not None:
+        return _call_submission_rpc(
+            """
+            SELECT rag.check_duplicate_document(
+                %s::text,
+                %s::text,
+                %s::text,
+                %s::text
+            )
+            """,
+            (
+                normalized_file_sha,
+                normalized_content_sha,
+                normalized_source,
+                normalized_model,
+            ),
+            failure_message="The duplicate document check failed.",
         )
 
     return _call_submission_rpc(
